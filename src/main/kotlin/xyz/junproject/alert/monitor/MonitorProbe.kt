@@ -16,7 +16,7 @@ fun interface MonitorProbe {
  * `X-Caller-Service` 를 싣지 않는 감시 대상의 이름.
  * 규약 2.1 의 서비스 목록에 없고 앞에 nginx 가 없는 대상 — 새 감시 대상을 더할 때 여기에 넣을지 본다.
  */
-private val OUTSIDE_MONITORS = setOf("claude-runner")
+private val OUTSIDE_MONITORS = setOf("claude-runner", "practice-runner")
 
 /** HTTP 로 확인한다 — 시간 제한을 넘기면 실패. 어떤 예외도 밖으로 내보내지 않고 실패 결과로 돌려준다. */
 class HttpMonitorProbe(
