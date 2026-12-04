@@ -28,7 +28,8 @@ import java.util.concurrent.Executors
  * - 우리 서비스로 가는 호출 = 감시의 확인(`monitors.yml` 의 대상 가운데 규약 §2.1 의 서비스 — front · backend · llm · 배포 마스터 · 에이전트 · observe · admin)과
  *   활성 자리 확인(alert 자신의 nginx). 머리글은 **정확히 하나** · 값은 `alert`(소문자 · 코드의 상수). 바퀴마다 다시 볼 때도.
  * - 들어온 요청의 `X-Caller-Service` 를 옮겨 싣지 않는다 · 설정(`SERVER_NAME` — 테스트에서는 `front` 로 둔다)에서 읽지 않는다.
- * - 바깥에는 싣지 않는다 — 발송 채널(디스코드 · 슬랙 웹훅)과, 규약 §2.1 의 목록에 없고 앞에 nginx 가 없는 Claude 실행 자리의 감시(`claude-runner`).
+ * - 바깥에는 싣지 않는다 — 발송 채널(디스코드 · 슬랙 웹훅)과, 규약 §2.1 의 목록에 없고 앞에 nginx 가 없는 Claude 실행 자리의 감시(`claude-runner`) ·
+ *   실습 채점 러너의 감시(`practice-runner`).
  * - 그 밖의 머리글(요청 ID) · 감시의 판정은 그대로.
  * 가짜는 실제 소켓의 JDK `HttpServer` — 받은 머리글을 그대로 본다.
  */
@@ -78,7 +79,7 @@ class CallerServiceHeaderTest {
         return MonitorsFile.parse(text) { variable -> server.url("/$variable") }
     }
 
-    private val outsideMonitors = setOf("claude-runner")
+    private val outsideMonitors = setOf("claude-runner", "practice-runner")
 
     // ---- 우리 서비스: 감시 · 자리 확인 ----
 
@@ -101,10 +102,10 @@ class CallerServiceHeaderTest {
     }
 
     @Test
-    fun `실제 감시 대상 가운데 우리 서비스에는 싣고 Claude 실행 자리에는 싣지 않는다`() {
+    fun `실제 감시 대상 가운데 우리 서비스에는 싣고 Claude 실행 자리와 실습 채점 러너에는 싣지 않는다`() {
         val server = FakeServer()
         val definitions = realMonitors(server)
-        assertTrue(definitions.any { it.name == "claude-runner" }, "준비: monitors.yml 에 claude-runner 가 없다")
+        outsideMonitors.forEach { name -> assertTrue(definitions.any { it.name == name }, "준비: monitors.yml 에 $name 가 없다") }
         definitions.forEach { definition ->
             val before = server.received.size
             assertEquals(ProbeResult.HEALTHY, probe.check(definition), "준비: ${definition.name} 를 정상으로 보지 못했다")
@@ -140,11 +141,16 @@ class CallerServiceHeaderTest {
         assertEquals(2 + definitions.size * 2, calls.size, "준비: 두 바퀴에 모든 대상을 보지 않았다 ${calls.map { it.path }}")
         assertTrue(inbox.received.isEmpty(), "준비: 모두 정상인데 알렸다 ${inbox.received}")
         slotCalls.forEach { assertCallerIsAlert(it, "자리 확인") }
-        val runnerPath = java.net.URI.create(definitions.single { it.name == "claude-runner" }.url).path
-        assertEquals(2, calls.count { it.path == runnerPath }, "준비: Claude 실행 자리를 두 바퀴 보지 않았다")
+        val outsidePaths = outsideMonitors.associateWith { name ->
+            val definition = definitions.singleOrNull { it.name == name }
+            assertNotNull(definition, "준비: monitors.yml 에 $name 가 없다")
+            java.net.URI.create(definition!!.url).path
+        }
+        outsidePaths.forEach { (name, path) -> assertEquals(2, calls.count { it.path == path }, "준비: $name 를 두 바퀴 보지 않았다") }
         calls.filter { it.path != "/slot" }.forEach { request ->
-            if (request.path == runnerPath) {
-                assertNull(request.headers["x-caller-service"], "Claude 실행 자리의 감시에 실었다")
+            val outsideName = outsidePaths.entries.firstOrNull { it.value == request.path }?.key
+            if (outsideName != null) {
+                assertNull(request.headers["x-caller-service"], "$outsideName(규약의 목록 밖 · nginx 없음)의 감시에 실었다")
             } else {
                 assertCallerIsAlert(request, "감시 ${request.path}")
             }
