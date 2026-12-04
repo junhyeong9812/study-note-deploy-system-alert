@@ -90,6 +90,17 @@ class HttpMonitorProbeTest {
     }
 
     @Test
+    fun `실습 채점 러너의 health 가 503 이면 저장소의 감시 대상으로 실패로 본다`() {
+        // 러너는 엔진에 닿지 못하거나 채점 이미지가 없으면 503 을 낸다 — 저장소의 monitors.yml 에 적힌 대상 그대로 확인한다
+        val base = serve(503, "{}").removeSuffix("/")
+        val text = javaClass.getResource("/monitors.yml")!!.readText()
+        val practiceRunner = MonitorsFile.parse(text) { name -> if (name == "MONITOR_PRACTICE_RUNNER_URL") base else "http://example.invalid" }
+            .singleOrNull { it.name == "practice-runner" }
+        assertNotNull(practiceRunner, "준비: monitors.yml 에 practice-runner 가 없다")
+        assertEquals(ProbeResult.failed("status 503"), probe.check(practiceRunner!!))
+    }
+
+    @Test
     fun `연결이 안 되면 예외 없이 실패로 돌려준다`() {
         val closedPort = ServerSocket(0).use { it.localPort }
         assertFalse(check("http://127.0.0.1:$closedPort/").healthy)

@@ -42,10 +42,32 @@ class MonitorsFileTest {
         assertFalse(Regex("""\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}""").containsMatchIn(text), "monitors.yml 에 IP 가 있다")
         val names = Regex("""\$\{([A-Z0-9_]+)}""").findAll(text).map { it.groupValues[1] }.toSet()
         val definitions = MonitorsFile.parse(text) { name -> if (name in names) "http://example.invalid" else null }
-        assertEquals(11, definitions.size)
+        assertEquals(12, definitions.size)
         assertEquals(MonitorDefinition.Expectation.COMPONENTS, definitions.single { it.name == "backend-deps" }.expect)
         assertEquals(MonitorDefinition("observe", "http://example.invalid/health", MonitorDefinition.Expectation.STATUS), definitions.single { it.name == "observe" })
         assertEquals(MonitorDefinition("admin", "http://example.invalid/api/health", MonitorDefinition.Expectation.STATUS), definitions.single { it.name == "admin" })
         assertEquals(MonitorDefinition("claude-runner", "http://example.invalid/health", MonitorDefinition.Expectation.STATUS), definitions.single { it.name == "claude-runner" })
+    }
+
+    @Test
+    fun `저장소의 monitors yml 은 실습 채점 러너의 health 를 상태 코드로 본다`() {
+        val text = javaClass.getResource("/monitors.yml")!!.readText()
+        val definitions = MonitorsFile.parse(text) { name -> if (name == "MONITOR_PRACTICE_RUNNER_URL") "http://practice-runner.example.invalid:15300" else "http://example.invalid" }
+        val practiceRunner = definitions.singleOrNull { it.name == "practice-runner" }
+        assertNotNull(practiceRunner, "monitors.yml 에 practice-runner 가 없다 ${definitions.map { it.name }}")
+        assertEquals(MonitorDefinition("practice-runner", "http://practice-runner.example.invalid:15300/health", MonitorDefinition.Expectation.STATUS), practiceRunner)
+    }
+
+    @Test
+    fun `저장소의 monitors yml 은 실습 채점 러너의 주소가 없거나 비면 Claude 실행 자리처럼 뜨지 않는다`() {
+        val text = javaClass.getResource("/monitors.yml")!!.readText()
+        listOf("MONITOR_CLAUDE_RUNNER_URL", "MONITOR_PRACTICE_RUNNER_URL").forEach { missing ->
+            listOf<String?>(null, "", "   ").forEach { value ->
+                val error = assertThrows(IllegalArgumentException::class.java, {
+                    MonitorsFile.parse(text) { name -> if (name == missing) value else "http://example.invalid" }
+                }, "$missing 가 ${value?.let { "'$it'" } ?: "없음"} 인데 떴다")
+                assertTrue(error.message!!.contains(missing), "$missing 를 이유로 들지 않았다: ${error.message}")
+            }
+        }
     }
 }
