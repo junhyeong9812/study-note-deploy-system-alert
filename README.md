@@ -24,7 +24,7 @@
 
 `claude-runner`(Claude 실행 자리의 `/health`)는 죽음 · 토큰 없음 · 장부 못 씀과, 실제 호출이 3번 이어서 실패한 상태(`claude_failing` — 토큰의 만료가 이렇게 드러난다)를 200 이 아닌 답으로 낸다.
 
-`practice-runner`(실습 채점 러너의 `/health`)는 죽음 · Docker 엔진에 닿지 못함 · 채점 이미지 없음을 200 이 아닌 답(503)으로 낸다.
+`practice-runner`(실습 채점 러너의 `/health`)는 Docker 엔진에 닿지 못함 · 채점 이미지 없음을 503 으로 낸다. 러너가 죽으면 연결이 되지 않아 같은 실패로 본다.
 
 ## API
 
