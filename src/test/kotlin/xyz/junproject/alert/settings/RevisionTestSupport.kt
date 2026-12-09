@@ -49,10 +49,17 @@ object RevisionMarkers {
     const val SETTINGS_SECRET = "MARKER-rev-settings-secret-Jq5w"
     const val ALERT_SECRET = "MARKER-rev-alert-secret-Ub2c"
     const val SETTINGS_HEADER = "X-Alert-Settings-Secret"
-    /** 가짜 대상이 실패로 답할 때 본문의 status 글 — 감시 · probe 의 사유에 실리면 새어 나간 것이다 */
-    const val TARGET_BODY_STATUS = "MARKER-target-body-Rf4k"
-    /** 실패 사유의 갈래(계약 「사유는 갈래로만」) */
-    val reasonCategory = Regex("^(status [0-9]{3}|timeout|unreachable|components: [a-z0-9_.\\-]+(, [a-z0-9_.\\-]+)*|failed)$")
+    /** 가짜 대상이 실패로 답할 때 본문의 status 글 — 대상이 답한 상태 글은 사유에 실려도 된다(계약: 지금 있는 사유의 꼴 그대로) */
+    const val TARGET_BODY_STATUS = "model_missing"
+    /**
+     * 실패 사유가 가질 수 있는 꼴(계약 「사유에 예외의 문구를 싣지 않는다」): 지금 있는 꼴(`status <n>` 과 대상이 답한 상태 글 ·
+     * 구성 요소의 이름 · 시간 제한의 고정 문구 — 기존 `HttpMonitorProbeTest` 가 고정한 것) 또는 예외로 끝난 경우의 고정 낱말.
+     */
+    val reasonCategory = Regex("^(status [0-9]{3}( \\([A-Za-z0-9_.\\-]+\\))?|[0-9]+초 안에 응답이 끝나지 않았다|정상이 아닌 구성 요소: [a-z0-9_.\\-]+(, [a-z0-9_.\\-]+)*|components 가 비어 있다|components 본문을 읽을 수 없다|unreachable|failed)$")
+    const val STATUS_503 = "status 503 (model_missing)"
+    const val COMPONENTS_REDIS = "정상이 아닌 구성 요소: redis"
+    /** 예외로 끝난 확인의 사유 — 고정 낱말 둘 가운데 하나 */
+    val exceptionWords = setOf("unreachable", "failed")
     /** 쓰지 않는 표식 주소(부르지 않는다) — 응답 · 기록에 이 대역이 보이면 값이 샌 것이다 */
     const val UNUSED_HOST = "203.0.113.61"
 }

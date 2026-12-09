@@ -229,7 +229,7 @@ class RevisionRoutesTest {
     // ---------------------------------------------------------------- probe
 
     @Test
-    fun `probe 는 한 번 불러 본 결과를 갈래 사유로 답하고 아무것도 저장하거나 알리지 않는다`() {
+    fun `probe 는 한 번 불러 본 결과를 지금의 사유 꼴로 답하고 아무것도 저장하거나 알리지 않는다`() {
         val alert = lab.start()
         lab.set("alpha", "/down", FakeTargets.Behavior.DOWN)
         lab.set("beta", "/parts", FakeTargets.Behavior.COMPONENTS_DOWN)
@@ -242,8 +242,8 @@ class RevisionRoutesTest {
         assertEquals(1, lab.targets.receivedFor("alpha-Wq", "/health"), "그 주소를 한 번 부르지 않았다")
 
         val cases = listOf(
-            Triple("MONITOR_ALPHA_URL", "/down", "status") to "status 503",
-            Triple("MONITOR_BETA_URL", "/parts", "components") to "components: redis",
+            Triple("MONITOR_ALPHA_URL", "/down", "status") to RevisionMarkers.STATUS_503,
+            Triple("MONITOR_BETA_URL", "/parts", "components") to RevisionMarkers.COMPONENTS_REDIS,
             Triple("MONITOR_REFUSED_URL", "/health", "status") to "unreachable",
         )
         for ((request, reason) in cases) {
@@ -258,7 +258,7 @@ class RevisionRoutesTest {
     }
 
     @Test
-    fun `probe 는 3초 안에 끝나고 넘기면 timeout 이다`() {
+    fun `probe 는 3초 안에 끝나고 넘기면 시간 제한의 고정 문구다`() {
         val alert = lab.start()
         lab.set("gamma", "/stall", FakeTargets.Behavior.STALL)
         val started = System.nanoTime()
@@ -266,7 +266,7 @@ class RevisionRoutesTest {
         val elapsed = Duration.ofNanos(System.nanoTime() - started)
         lab.targets.releaseStalled()
         assertEquals(200, reply.status, reply.text)
-        assertEquals("timeout", reply.json().path("data").path("reason").asString(), reply.text)
+        assertEquals("3초 안에 응답이 끝나지 않았다", reply.json().path("data").path("reason").asString(), reply.text)
         assertTrue(elapsed < Duration.ofMillis(4500), "기한 3초를 넘겨 매달렸다: $elapsed")
     }
 
