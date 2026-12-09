@@ -20,7 +20,14 @@
 
 ## 감시 대상
 
-`src/main/resources/monitors.yml` 에 적는다. 주소는 적지 않고 서버 `.env` 의 환경변수로 가리킨다. 형식이 틀리거나 가리킨 환경변수가 없으면 뜨지 않는다 — **대상을 더한 판을 내기 전에 서버 `.env` 에 그 환경변수를 먼저 둔다**(예: `claude-runner` 는 `MONITOR_CLAUDE_RUNNER_URL`, `practice-runner` 는 `MONITOR_PRACTICE_RUNNER_URL`).
+감시 대상은 `alert.db` 의 **판(revision)** 으로 저장된다. 판 한 줄은 이름 · 주소 설정의 이름(`MONITOR_*_URL`) · 경로 · 정상의 기준(`status` · `components`)이고, 주소 = 그 설정의 값 + 경로다(경로는 치환하지 않는다). 어드민의 "알림 설정" 화면이 아래의 판 경로로 더하고 · 고치고 · 빼고 · 앞 판으로 되돌린다.
+
+- 판은 덧붙이기만 한다(누가 · 언제 · 목록 전체). 되돌리기는 앞 판의 목록으로 새 판을 만든다. 새 판은 **다음 감시 바퀴(30초 안)** 에 켜진다 — 그때 설정 변경 알림이 한 번 나가고(누가 · 더한 것 · 뺀 것 · 고친 것), 뺀 대상의 진행 중 장애는 "감시에서 뺌"으로 그 알림에 실린 채 닫힌다. 남는 대상의 연속 실패 수 · 진행 중 장애는 이어진다.
+- 주소 설정은 서버 `.env` 에 먼저 있어야 고를 수 있다(값이 비지 않은 http(s) 주소인 `MONITOR_*_URL` 만). 새 서비스를 감시하려면 `.env` 에 그 주소를 더하고 다시 띄운 뒤 화면에서 고른다.
+- 판이 하나도 없으면 처음 뜰 때 `src/main/resources/monitors.yml` 의 목록이 1번 판(씨앗)이 된다 — 파일의 모든 줄이 `${MONITOR_*_URL}` + 경로의 꼴일 때만(아니면 파일로 돌고 `GET /settings` 에 `emergency_reason = seed_unconvertible`).
+- **판이 있으면 `monitors.yml` 을 고쳐도 감시는 바뀌지 않는다** — 파일은 씨앗과 비상용이다. 저장소(`alert.db`)를 쓸 수 없거나 이 서버에서 풀리는 판이 없을 때만 파일로 돌고, 그 사실을 `GET /settings` 의 `emergency` · `emergency_reason` 에 드러낸다(`/health` 는 그대로). 판이 없을 때 파일의 형식이 틀리거나 가리킨 환경변수가 없으면 뜨지 않는다.
+- **판을 쓰기 전의 이미지로 되돌리면 감시 대상이 `monitors.yml` 의 목록으로 돌아간다**(옛 이미지는 판을 모른다) — 화면에서 더한 대상은 감시에서 빠지고 뺀 대상은 돌아온다. 되돌린 뒤 `GET /monitors` 로 목록을 확인한다.
+- 이름에 묶인 동작은 그대로다: `claude-runner` · `practice-runner` 는 `X-Caller-Service` 를 싣지 않는다(다른 이름으로 더한 바깥 대상에는 실린다).
 
 `claude-runner`(Claude 실행 자리의 `/health`)는 죽음 · 토큰 없음 · 장부 못 씀과, 실제 호출이 3번 이어서 실패한 상태(`claude_failing` — 토큰의 만료가 이렇게 드러난다)를 200 이 아닌 답으로 낸다.
 
@@ -34,8 +41,13 @@
 | `POST /events` | `X-Alert-Secret` | 다른 서버가 알릴 일을 보낸다: `{source, kind, severity, key, title, detail}`. 같은 `key` 는 10분에 한 번만 발송 |
 | `GET /monitors` | `X-Alert-Secret` | 대상별 현재 상태 |
 | `GET /incidents?limit=` | `X-Alert-Secret` | 알린 일의 기록(30일 보관) |
-| `GET /settings` | `X-Alert-Settings-Secret` | 지금 설정 — 감시 대상(이름 · 기준 · 가린 주소: 환경 변수 이름과 경로만) · 채널(종류 · 설정됨 · 순서) · 규칙 · 맡은 자리 여부. 비밀값 · 호스트 · IP · 포트는 내지 않는다 |
+| `GET /settings` | `X-Alert-Settings-Secret` | 지금 설정 — 감시 대상(이름 · 기준 · 가린 주소: 환경 변수 이름과 경로만 — 도는 판에서) · 채널(종류 · 설정됨 · 순서) · 규칙 · 맡은 자리 여부 · `revision`(도는 판, 파일로 돌면 null) · `latest_revision`(저장된 최신) · `emergency` · `emergency_reason` · `address_variables`(고를 수 있는 주소 설정의 이름). 비밀값 · 호스트 · IP · 포트는 내지 않는다 |
 | `POST /settings/test-send` | `X-Alert-Settings-Secret` | `{requested_by}`(200자까지). 설정된 채널마다 따로 한 번 시험 알림을 보내고 채널별 결과를 답한다. 사건 · 미발송 보관함에 남지 않는다. 두 자리를 합쳐 30초에 한 번(넘으면 429) |
+| `GET /settings/revisions` | `X-Alert-Settings-Secret` | 최근 50판(번호 내림차순): 번호 · 언제 · 누가 · 대상 수 · 앞 판과의 차이(더함 · 뺌 · 고침) · 적용 여부 |
+| `GET /settings/revisions/{id}` | `X-Alert-Settings-Secret` | 그 판의 목록(이름 · 주소 설정 · 경로 · 기준 · 가린 주소). 없으면 404 |
+| `POST /settings/revisions` | `X-Alert-Settings-Secret` | `{requested_by, base_revision, monitors[]}` — 새 판. `base_revision` 은 지금의 `latest_revision`(판이 없으면 0) — 다르면 409 `stale_revision`. 틀린 칸은 422 `errors[]`(index · field · code) — 아무것도 저장하지 않는다. 같은 목록이면 422 `no_change` |
+| `POST /settings/revisions/{id}/restore` | `X-Alert-Settings-Secret` | `{requested_by, base_revision}` — 그 판의 목록으로 새 판(검사는 새 판과 같다) |
+| `POST /settings/monitors/probe` | `X-Alert-Settings-Secret` | `{address_variable, path, expect}` — 한 번 불러 본 결과 `{healthy, reason}`(기한 3초 · 저장 · 알림 없음). 이 자리에서 5초에 한 번(넘으면 429) |
 | `POST /admin/drain` | 자리의 로컬 포트로만 | 무중단 배포의 정리 알림 — 구 자리가 곧바로 감시를 내려놓는다 |
 
 ## 무중단 배포와 활성 자리
@@ -54,7 +66,8 @@
 - 발송은 전용 스레드가 한다 — 채널이 느리거나 죽어도 다음 바퀴와 사건 접수가 밀리지 않는다.
 - 모든 채널이 실패한 알림은 버리지 않고 보관했다가 다음 바퀴에 다시 보낸다(상한 200건, 넘으면 오래된 것부터 버리고 error 로그). 재시작해도 최근 24시간의 미발송 건은 기록에서 되살린다.
 - 채널 주소 같은 비밀값은 서버 `.env` 에만 둔다. `.env.example` 에 항목 이름이 있다.
-- `/settings` 두 경로는 여럿이 쓰는 `ALERT_SECRET` 이 아니라 `ALERT_SETTINGS_SECRET`(어드민과 알림 서버만)으로 연다. 비어 있으면 늘 거절하고, 앱과 다른 경로는 그대로 돈다.
+- `/settings` 경로들은 여럿이 쓰는 `ALERT_SECRET` 이 아니라 `ALERT_SETTINGS_SECRET`(어드민과 알림 서버만)으로 연다. 비어 있으면 늘 거절하고, 앱과 다른 경로는 그대로 돈다. 판을 만들거나 되돌리는 것도 이 비밀값으로만 된다.
+- 감시의 실패 사유는 상태 코드와 대상이 답한 상태 글 · 구성 요소의 이름 · 시간 제한 문구, 아니면 고정 낱말(`unreachable` · `failed`)이다 — 예외의 문구(풀어 쓴 주소가 들 수 있다)는 싣지 않는다.
 
 ## 구동
 
