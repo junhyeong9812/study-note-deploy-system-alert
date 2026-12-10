@@ -548,4 +548,22 @@ class MailDashboardLayoutTest {
         )
         for (notification in cases) assertNotMonitorDecorated(notification.title, notification, sendHtml(notification))
     }
+
+    @Test
+    fun `설정 변경과 백업 실패 알림은 감시의 꾸밈 없이 글이 모두 보인다`() {
+        // MonitorRevisions.changeNotification · DatabaseBackup.notifyFailure 의 제목 · 본문 틀 그대로
+        val cases = listOf(
+            Notification("설정 변경: 감시 대상 판 4", listOf("누가: admin·park", "더함: gamma, delta", "뺌: beta", "고침: alpha",
+                "감시에서 뺌(진행 중이던 장애): beta — 끊긴 시간 ${readable(Duration.ofMinutes(12))}", "건너뛴 판: 3(jun)").joinToString("\n"), Notification.Severity.WARNING),
+            Notification("설정 변경: 감시 대상 판 5", "누가: jun\n차이: 알 수 없음(앞 판의 글을 읽지 못함)", Notification.Severity.WARNING),
+            Notification("alert.db 백업 실패", "2026-12-10 의 백업을 만들지 못했다(copy_failed). 감시와 기록은 계속된다 — 데이터 폴더의 backup 폴더와 디스크를 확인한다.", Notification.Severity.WARNING),
+            Notification("alert.db 백업 — 옛 사본 정리 실패", "2026-12-10 의 사본은 만들었고 옛 사본을 지우지 못했다(cleanup_failed). 데이터 폴더의 backup 폴더의 권한과 디스크를 확인한다.", Notification.Severity.WARNING),
+            Notification("alert.db 백업 예약 안 됨", "ALERT_BACKUP_CRON 의 꼴이 틀려 백업이 예약되지 않았다(schedule_invalid). 감시는 계속된다 — 여섯 칸(초 분 시 일 월 요일)으로 고쳐 다시 띄운다.", Notification.Severity.WARNING),
+        )
+        for (notification in cases) {
+            val html = send(notification)
+            assertNotMonitorDecorated(notification.title, notification, html)
+            assertNoLineLost(notification.title, notification, html)
+        }
+    }
 }
