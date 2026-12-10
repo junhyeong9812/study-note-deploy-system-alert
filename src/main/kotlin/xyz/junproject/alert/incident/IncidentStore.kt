@@ -1,9 +1,11 @@
 package xyz.junproject.alert.incident
 
 import org.slf4j.LoggerFactory
+import org.springframework.dao.DataAccessException
 import org.springframework.jdbc.core.JdbcTemplate
 import xyz.junproject.alert.monitor.MonitorState
 import xyz.junproject.alert.monitor.MonitorStatus
+import java.sql.SQLException
 import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
@@ -48,7 +50,7 @@ class IncidentStore(private val jdbc: JdbcTemplate) {
     init {
         jdbc.execute("PRAGMA busy_timeout = $BUSY_TIMEOUT_MS")
         // WAL: 쓰는 쪽이 읽는 쪽을 막지 않고 커밋이 짧다 — 두 자리가 겹치는 동안의 잠금 실패를 줄인다
-        jdbc.execute("PRAGMA journal_mode = WAL")
+        switchToWal()
         jdbc.execute("PRAGMA synchronous = NORMAL")
         jdbc.execute(
             """CREATE TABLE IF NOT EXISTS incident (
@@ -83,6 +85,26 @@ class IncidentStore(private val jdbc: JdbcTemplate) {
         )
     }.onFailure { LoggerFactory.getLogger("alert").error("alert:alert:revision table unavailable — monitors run from the file: {}", it.message) }
         .isSuccess
+
+    /**
+     * WAL 로 바꾼다. 아직 WAL 이 아닌 파일에서 다른 연결(배포로 함께 뜬 다른 자리)이 잠금을 쥐고 있으면 이 문장은
+     * 잠금 기한(`busy_timeout`)을 기다리지 않고 곧바로 SQLITE_BUSY 로 끝난다 — 그대로 두면 저장소 전체가 꺼진 채 뜬다.
+     * 같은 기한([BUSY_TIMEOUT_MS]) 안에서 다시 시도하고, 기한을 넘기거나 다른 오류면 그대로 던진다.
+     * 이미 WAL 인 파일(운영에서 한 번이라도 뜬 뒤)에서는 바꿀 것이 없어 잠금을 잡지 않는다.
+     */
+    private fun switchToWal() {
+        val deadline = System.nanoTime() + BUSY_TIMEOUT_MS * 1_000_000L
+        while (true) {
+            try {
+                jdbc.execute("PRAGMA journal_mode = WAL")
+                return
+            } catch (error: DataAccessException) {
+                val busy = generateSequence<Throwable>(error) { it.cause }.filterIsInstance<SQLException>().any { it.errorCode == SQLITE_BUSY }
+                if (!busy || System.nanoTime() >= deadline) throw error
+                Thread.sleep(WAL_RETRY_PAUSE_MS)
+            }
+        }
+    }
 
     /** 기록하고 그 행의 id 를 돌려준다(발송이 끝난 뒤 [markDelivered]로 채널을 적는다). */
     @Synchronized
@@ -300,6 +322,8 @@ class IncidentStore(private val jdbc: JdbcTemplate) {
 
     companion object {
         const val BUSY_TIMEOUT_MS = 5000
+        private const val SQLITE_BUSY = 5
+        private const val WAL_RETRY_PAUSE_MS = 50L
         private const val REVISION_COLUMNS = "SELECT id, created_at, created_by, monitors, applied_at FROM settings_revision"
         // 글자 순서가 시간 순서와 같도록 자릿수를 고정한다(Instant.toString 은 소수 자릿수가 달라진다)
         private val fixedWidth = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
