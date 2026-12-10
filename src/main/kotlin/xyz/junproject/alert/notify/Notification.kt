@@ -12,14 +12,14 @@ data class Notification(
     fun asText(): String = if (body.isBlank()) title else "$title\n$body"
 }
 
-/** 심각도의 색(0xRRGGBB) — 메일의 머리 띠와 디스코드 임베드의 띠가 같이 쓴다(슬랙 블록에는 색 칸이 없다) */
+/** 심각도의 색(0xRRGGBB) — 메일의 맨 위 선 · 배지와 디스코드 임베드의 띠가 같이 쓴다(슬랙 블록에는 색 칸이 없다) */
 internal fun severityColor(severity: Notification.Severity): Int = when (severity) {
     Notification.Severity.CRITICAL -> 0xB42318   // 빨강
     Notification.Severity.WARNING -> 0xB54708    // 주황
     Notification.Severity.INFO -> 0x067647       // 초록
 }
 
-/** 꾸민 본문에서 본 본문의 한 줄 — "이름: 값" 꼴은 [Row](표의 두 칸), 그 밖은 [Text](문단) */
+/** 웹훅 채널(디스코드 · 슬랙)의 꾸민 본문에서 본 본문의 한 줄 — "이름: 값" 꼴은 [Row](표의 두 칸), 그 밖은 [Text](문단) */
 internal sealed interface BodyLine {
     data class Row(val name: String, val value: String) : BodyLine
     data class Text(val text: String) : BodyLine
@@ -29,7 +29,7 @@ internal sealed interface BodyLine {
 private const val ROW_NAME_LIMIT = 40
 
 /**
- * 본문을 줄로 나눠 세 채널이 같은 꼴로 그리게 한다. 빈 줄은 뺀다. 첫 `": "` 에서 나누고(값의 `http://x:8080` 은 그대로),
+ * 본문을 줄로 나눠 두 웹훅 채널이 같은 꼴로 그리게 한다(메일은 MailHtml.kt 가 따로 읽는다). 빈 줄은 뺀다. 첫 `": "` 에서 나누고(값의 `http://x:8080` 은 그대로),
  * 줄 앞의 목록 표시 `- `(여러 대상의 묶음 · 하루 요약의 대상 줄)는 이름에서 뗀다.
  */
 internal fun bodyLines(body: String): List<BodyLine> = body.lines().filter { it.isNotBlank() }.map { line ->
