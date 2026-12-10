@@ -63,7 +63,7 @@ class DatabaseBackup(
             stage = "rename_failed"
             Files.move(temporary, folder.resolve(name), StandardCopyOption.ATOMIC_MOVE)   // 같은 날의 파일은 갈아 쓴다
             temporary = null
-            stage = "cleanup_failed"
+            stage = CLEANUP_FAILED
             if (Files.isSymbolicLink(folder)) {
                 log.warn("alert:alert:backup written: {}/{} — {} is a symbolic link, old copies not removed", FOLDER, name, FOLDER)
                 return
@@ -77,8 +77,11 @@ class DatabaseBackup(
         }
     }
 
-    /** 백업 예약의 꼴이 틀려 예약하지 않았다 — error 한 줄 · [notify] 면 알림 한 건(대기 자리는 알리지 않는다) */
-    fun scheduleInvalid(now: Instant, notify: Boolean) = fail("schedule_invalid", LocalDate.ofInstant(now, zone), now, notify)
+    /** 백업 예약의 꼴이 틀려 예약하지 않았다 — error 한 줄(뜰 때 · 자리마다). 알림은 [notifyScheduleInvalid] 가 따로 낸다. */
+    fun scheduleInvalid() = logFailure(SCHEDULE_INVALID)
+
+    /** 틀린 예약의 알림 한 건 — 이 자리가 감시를 맡은 것으로 판정된 때 부른다 */
+    fun notifyScheduleInvalid(now: Instant) = notifyFailure(SCHEDULE_INVALID, LocalDate.ofInstant(now, zone), now)
 
     /** 사본을 읽기 전용으로 열어 적용된 판이 한 줄 이상인지 본다. 사본은 되돌림 일지 꼴이라 읽기만으로는 옆에 파일이 생기지 않는다. */
     private fun checkReadable(copy: Path) {
@@ -110,7 +113,8 @@ class DatabaseBackup(
             }
         }
         if (ahead.isNotEmpty()) {
-            log.warn("alert:alert:backup kept {} copies named after today ({}) — not counted or removed: {}", ahead.size, today, ahead.sorted().joinToString(", ") { "$FOLDER/$it" })
+            val shown = ahead.sorted().take(AHEAD_SHOWN).joinToString(", ") { "$FOLDER/$it" } + if (ahead.size > AHEAD_SHOWN) ", …" else ""
+            log.warn("alert:alert:backup kept {} copies named after today ({}) — not counted or removed: {}", ahead.size, today, shown)
         }
         val old = past.sortedByDescending { it.first }.drop(KEEP - 1).map { it.second }
         var removed = 0
@@ -133,15 +137,22 @@ class DatabaseBackup(
         }
     }
 
-    private fun fail(stage: String, day: LocalDate, now: Instant, notify: Boolean = true) {
-        val created = stage == "cleanup_failed"
-        if (created) log.error("alert:alert:backup written but old copies not removed ({})", stage)
+    private fun fail(stage: String, day: LocalDate, now: Instant) {
+        logFailure(stage)
+        notifyFailure(stage, day, now)
+    }
+
+    private fun logFailure(stage: String) {
+        if (stage == CLEANUP_FAILED) log.error("alert:alert:backup written but old copies not removed ({})", stage)
         else log.error("alert:alert:backup failed ({})", stage)
-        if (!notify || alertedDay.getAndSet(day) == day) return   // 그날은 이미 알렸다
-        val (title, detail) = when {
-            created -> "alert.db 백업 — 옛 사본 정리 실패" to
+    }
+
+    private fun notifyFailure(stage: String, day: LocalDate, now: Instant) {
+        if (alertedDay.getAndSet(day) == day) return   // 그날은 이미 알렸다
+        val (title, detail) = when (stage) {
+            CLEANUP_FAILED -> "alert.db 백업 — 옛 사본 정리 실패" to
                 "$day 의 사본은 만들었고 옛 사본을 지우지 못했다($stage). 데이터 폴더의 $FOLDER 폴더의 권한과 디스크를 확인한다."
-            stage == "schedule_invalid" -> "alert.db 백업 예약 안 됨" to
+            SCHEDULE_INVALID -> "alert.db 백업 예약 안 됨" to
                 "ALERT_BACKUP_CRON 의 꼴이 틀려 백업이 예약되지 않았다($stage). 감시는 계속된다 — 여섯 칸(초 분 시 일 월 요일)으로 고쳐 다시 띄운다."
             else -> "alert.db 백업 실패" to
                 "$day 의 백업을 만들지 못했다($stage). 감시와 기록은 계속된다 — 데이터 폴더의 $FOLDER 폴더와 디스크를 확인한다."
@@ -157,6 +168,10 @@ class DatabaseBackup(
         const val FOLDER = "backup"
         const val KEEP = 7
         const val KIND = "backup_failed"
+        private const val CLEANUP_FAILED = "cleanup_failed"
+        private const val SCHEDULE_INVALID = "schedule_invalid"
+        /** 앞날 이름의 warn 한 줄에 싣는 이름의 수 */
+        private const val AHEAD_SHOWN = 5
         val FILE_NAME = Regex("^alert-\\d{8}\\.db$")
         fun fileName(day: LocalDate): String = "alert-" + day.format(DateTimeFormatter.BASIC_ISO_DATE) + ".db"
     }
