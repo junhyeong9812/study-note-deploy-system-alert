@@ -218,6 +218,35 @@ object HtmlLook {
         return found
     }
 
+    private val innermostRow = Regex("(?is)<tr\\b[^>]*>((?:(?!<tr\\b).)*?)</tr\\s*>")
+    private val leaf = Regex("(?is)<(td|th|span|div|b|strong|em|i|p|a|font|li|h[1-6])\\b[^>]*>([^<]*)</\\1\\s*>")
+    private val conditionalComment = Regex("(?is)<!--\\[if[^\\]]*\\]>(.*?)<!\\[endif\\]-->")
+
+    /** 가장 안쪽 행(tr)의 보이는 글 — 안에 다른 행이 없는 tr */
+    fun innermostRows(html: String): List<String> = innermostRow.findAll(html).map { collapse(unescape(stripTags(it.groupValues[1]))) }.toList()
+
+    /** 이름과 값이 같은 행 안에 이 차례로 있는가(배치가 두 칸이든 한 칸이든) */
+    fun sameRow(html: String, name: String, value: String): Boolean = innermostRows(html).any { row ->
+        val at = row.indexOf(name)
+        at >= 0 && row.indexOf(value, at + name.length) >= 0
+    }
+
+    /** 잎 요소(안에 다른 태그가 없는 요소)의 글과 그 자리(원래 HTML 의 위치) — 칩 · 배지 · 카드 낱말을 찾을 때 */
+    data class Leaf(val at: Int, val text: String, val openTag: String)
+    fun leaves(html: String): List<Leaf> = leaf.findAll(html).map { match ->
+        Leaf(match.range.first, collapse(unescape(match.groupValues[2])), match.value.substring(0, match.value.indexOf('>') + 1))
+    }.toList()
+
+    /** Outlook 용 조건부 주석(`<!--[if mso]> … <![endif]-->`)의 안쪽 */
+    fun conditionalComments(html: String): List<String> = conditionalComment.findAll(html).map { it.groupValues[1] }.toList()
+
+    /** 글이 굵게(또는 강조 요소로) 그려졌는가 — 그 글을 바로 담은 요소가 b · strong · font-weight 600 이상 */
+    fun isBold(html: String, text: String): Boolean {
+        val escaped = Regex.escape(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+        return Regex("(?is)<(b|strong)\\b[^>]*>[^<]*?$escaped").containsMatchIn(html) ||
+            Regex("(?is)<[a-z][a-z0-9]*\\b[^>]*font-weight\\s*:\\s*(bold|bolder|[6-9]00)[^>]*>[^<]*?$escaped").containsMatchIn(html)
+    }
+
     /** "이름: 값" 이 이어진 두 칸으로 있는가(이름 칸 끝의 `:` 는 있어도 된다) */
     fun hasRow(cells: List<String>, name: String, value: String): Boolean =
         cells.zipWithNext().any { (left, right) -> left.removeSuffix(":").trim() == name && right == value }

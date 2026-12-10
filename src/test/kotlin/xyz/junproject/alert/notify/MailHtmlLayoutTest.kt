@@ -81,21 +81,20 @@ class MailHtmlLayoutTest {
     }
 
     @Test
-    fun `이름 콜론 값 꼴의 줄은 표의 두 칸이 되고 그 밖의 줄은 문단이 된다`() {
+    fun `이름 콜론 값 꼴의 줄은 이름과 값이 같은 행에 있고 문장은 보이는 글에 있다`() {
+        // 시안 A(대시보드형)로 바뀌며 '가장 안쪽 두 칸 · 문장은 <p>' 고정을 '같은 행 · 보이는 글'로 풀었다(계약의 변경)
         val html = sendAndRead(testSendLike).html
-        val cells = HtmlLook.cells(html)
-        assertTrue(HtmlLook.hasRow(cells, "보낸 사람", "jun"), "'보낸 사람: jun' 이 두 칸이 아니다: $cells")
-        assertTrue(HtmlLook.hasRow(cells, "시각", "2026-11-25 10:15:30 (KST)"), "'시각: …' 이 두 칸이 아니다: $cells")
+        assertTrue(HtmlLook.sameRow(html, "보낸 사람", "jun"), "'보낸 사람: jun' 의 이름과 값이 같은 행에 없다: ${HtmlLook.innermostRows(html)}")
+        assertTrue(HtmlLook.sameRow(html, "시각", "2026-11-25 10:15:30 (KST)"), "'시각: …' 의 이름과 값이 같은 행에 없다: ${HtmlLook.innermostRows(html)}")
         val sentence = "알림 설정 화면에서 보낸 시험입니다 — 장애가 아닙니다."
-        assertTrue(HtmlLook.paragraphs(html).any { it == sentence }, "문장 줄이 문단(<p>)이 아니다: ${HtmlLook.paragraphs(html)}")
+        assertTrue(HtmlLook.visibleText(html).contains(sentence), "문장 줄이 보이는 글에 없다")
     }
 
     @Test
     fun `콜론이 여럿인 줄은 첫 콜론 빈칸에서만 나뉘고 값의 주소는 링크가 아니라 글자다`() {
         val html = sendAndRead(Notification("응답 없음: llm", "url: http://x:8080/a\n원인: 연결 거부: 포트 닫힘", Notification.Severity.CRITICAL)).html
-        val cells = HtmlLook.cells(html)
-        assertTrue(HtmlLook.hasRow(cells, "url", "http://x:8080/a"), "$cells")
-        assertTrue(HtmlLook.hasRow(cells, "원인", "연결 거부: 포트 닫힘"), "$cells")
+        assertTrue(HtmlLook.sameRow(html, "url", "http://x:8080/a"), "${HtmlLook.innermostRows(html)}")
+        assertTrue(HtmlLook.sameRow(html, "원인", "연결 거부: 포트 닫힘"), "${HtmlLook.innermostRows(html)}")
         assertEquals(emptyList<String>(), HtmlLook.tags(html).filter { it.contains("x:8080") }, "본문의 주소가 태그(링크)가 됐다")
     }
 
@@ -112,7 +111,7 @@ class MailHtmlLayoutTest {
     }
 
     @Test
-    fun `심각도에 따라 머리 띠의 색이 다르다 - 세 심각도가 서로 다른 색 값`() {
+    fun `심각도에 따라 선 · 배지의 색이 다르다 - 세 심각도가 서로 다른 색 값`() {
         val colors = Notification.Severity.entries.associateWith { severity ->
             HtmlLook.colors(sendAndRead(Notification("응답 없음: llm", "status 503", severity)).html)
         }

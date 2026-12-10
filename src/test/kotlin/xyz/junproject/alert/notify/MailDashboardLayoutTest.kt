@@ -1,0 +1,335 @@
+package xyz.junproject.alert.notify
+
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import xyz.junproject.alert.incident.Incident
+import xyz.junproject.alert.incident.MonitorChange
+import xyz.junproject.alert.monitor.MonitorState
+import xyz.junproject.alert.monitor.MonitorStatus
+import xyz.junproject.alert.monitor.readable
+import xyz.junproject.alert.summary.DailySummary
+import java.time.Duration
+import java.time.Instant
+
+/**
+ * 메일의 디자인 — 시안 A(대시보드형). 명세 끝 절 「메일의 디자인 — 시안 A(대시보드형)로 확정」의 지킬 것:
+ * 읽어 내지 못하면 원래 줄을 그대로 보인다(본문의 어떤 줄도 사라지지 않는다) · 지어내지 않는다(숫자 카드는 본문의 그 줄에서 온 수만) ·
+ * 읽어 낸 꾸밈(상태 칩 · 굵은 지속 시간 · 심각도 배지의 낱말) · 앞의 불변식(무력화 · 바깥 것 없음 · 이미지 없음 · 글자 본문 · 제목 줄).
+ *
+ * 테스트가 알아보는 꼴(구현이 맞춰야 할 것):
+ * - 숫자 카드 = 가장 안쪽 표 칸(td · th) 하나의 보이는 글이 "<수> <낱말>" 또는 "<낱말> <수>" (낱말: 정상 · 장애 · 확인 전 · DOWN…).
+ * - 상태 칩 = 잎 요소(안에 다른 태그가 없는 요소)의 글이 정확히 "정상" · "장애" · "확인 전". 대상 줄의 칩은 그 대상 이름 뒤 · 다음 대상 이름 앞에 있다.
+ * - 심각도 배지 = 잎 요소의 글이 "장애" · "경고" · "알림"(앞에 기호 한 글자는 있어도 된다 — `✕ 장애`).
+ * - 지속 시간의 굵음 = 그 글을 바로 담은 요소가 b · strong · font-weight 600 이상.
+ */
+class MailDashboardLayoutTest {
+    private val sender = MimeRecordingMailSender()
+    private val channel = MailChannel(sender, PrettyMarkers.MAIL_FROM, PrettyMarkers.MAIL_TO)
+    private val now = Instant.parse("2026-12-10T00:00:00Z")
+
+    private fun send(notification: Notification): String {
+        sender.mimeMessages.clear(); sender.simpleMessages.clear()
+        channel.send(notification)
+        assertEquals(0, sender.simpleMessages.size, "HTML 없이 글자로만 보냈다: ${notification.title}")
+        val read = ReadMail(sender.mimeMessages.single())
+        assertEquals(notification.asText(), read.text, "글자 본문이 asText 와 다르다: ${notification.title}")
+        return read.html
+    }
+
+    // ---------- 알림 일곱 가지의 실제 꼴(main 의 문자열 틀 · DailySummary.compose) ----------
+
+    private fun dailySummary(): Notification = DailySummary.compose(
+        linkedMapOf(
+            "front" to MonitorState(MonitorStatus.UP),
+            "backend" to MonitorState(MonitorStatus.DOWN, 3, now.minus(Duration.ofMinutes(25)), now.minus(Duration.ofMinutes(25)), "status 502"),
+            "llm" to MonitorState(MonitorStatus.UP),
+            "observe" to MonitorState(MonitorStatus.UNKNOWN),
+        ),
+        listOf(
+            MonitorChange(now.minus(Duration.ofMinutes(25)), "backend", MonitorStatus.DOWN, null),
+            MonitorChange(now.minus(Duration.ofHours(3)), "llm", MonitorStatus.DOWN, null),
+            MonitorChange(now.minus(Duration.ofHours(3)).plusSeconds(200), "llm", MonitorStatus.UP, 200),
+        ),
+        listOf(Incident(now.minus(Duration.ofHours(2)), "event", "deploy", "[ci-cd] 배포 실패", "", "discord")),
+        0, now,
+    )
+
+    private fun kinds(): Map<String, Notification> = linkedMapOf(
+        "monitor_down" to Notification("응답 없음: backend", "status 502", Notification.Severity.CRITICAL),
+        "monitor_down 묶음" to Notification("응답 없음: 대상 3개",
+            "- front: status 502\n- backend: 5초 안에 응답이 끝나지 않았다\n- observe: 정상이 아닌 구성 요소: elasticsearch, redis", Notification.Severity.CRITICAL),
+        "monitor_up" to Notification("복구: llm", "끊긴 시간 ${readable(Duration.ofSeconds(185))}", Notification.Severity.INFO),
+        "monitor_still_down" to Notification("아직 응답 없음: backend (${readable(Duration.ofMinutes(30))}째)", "status 502", Notification.Severity.CRITICAL),
+        "event" to Notification("[ci-cd] 배포 실패", "단계: 이미지 빌드\n커밋: 1a2b3c4\n이미지를 올리지 못했다 — 직전 판이 그대로 돈다.", Notification.Severity.WARNING),
+        "test_send" to Notification("시험 알림", "알림 설정 화면에서 보낸 시험입니다 — 장애가 아닙니다.\n보낸 사람: jun\n시각: 2026-12-10 09:00:00 (KST)", Notification.Severity.INFO),
+        "daily_summary" to dailySummary(),
+    )
+
+    // ---------- 1. 본문의 어떤 줄도 사라지지 않는다 ----------
+
+    private val states = listOf("정상", "장애", "확인 전")
+    private fun withoutMarker(line: String) = line.removePrefix("- ").removePrefix("* ")
+
+    /** 줄의 낱말 — 목록 표시와 나눔 기호(빈칸 · `:` · `,` · `—` · `·` · 괄호)를 뺀 것 */
+    private fun words(line: String) = withoutMarker(line).split(Regex("[\\s:,—·()]+")).filter { it.isNotBlank() }
+
+    /**
+     * 줄 하나가 보이는 글에 있는가.
+     * - 읽어 낼 수 있는 대상 줄(`- 이름: 정상|장애|확인 전…`) · `대상 N개:` 줄 · 복구의 `끊긴 시간 …` 줄: 낱말이 모두 있다(꾸밈으로 나뉘어도 된다).
+     * - 그 밖의 `이름: 값` 줄: 이름과 값이 각각 그대로 있다(읽어 내지 못한 줄은 원래 글 그대로).
+     * - 콜론이 없는 줄: 줄 전체가 그대로 있다.
+     */
+    private fun lineProblems(line: String, visible: String): List<String> {
+        if (line.isBlank()) return emptyList()
+        val bare = withoutMarker(line)
+        val readableTarget = line.startsWith("- ") && bare.contains(": ") && states.any { bare.substringAfter(": ").startsWith(it) }
+        val tokensOnly = readableTarget || Regex("^대상 \\d+개: 정상 \\d+, 장애 \\d+, 확인 전 \\d+$").matches(line) || line.startsWith("끊긴 시간 ")
+        return when {
+            tokensOnly -> words(line).filter { !visible.contains(it) }.map { "'$line' 의 낱말 '$it'" }
+            bare.contains(": ") -> listOf(bare.substringBefore(": "), bare.substringAfter(": ")).map { it.trim() }
+                .filter { it.isNotEmpty() && !visible.contains(HtmlLook.collapse(it)) }.map { "'$line' 의 '$it'" }
+            else -> if (visible.contains(HtmlLook.collapse(bare))) emptyList() else listOf("'$line' 전체")
+        }
+    }
+
+    private fun assertNoLineLost(label: String, notification: Notification, html: String) {
+        val visible = HtmlLook.visibleText(html)
+        assertTrue(visible.contains(HtmlLook.collapse(notification.title.removePrefix("[ci-cd] "))), "$label: 제목이 없다")
+        val lost = notification.body.lines().flatMap { lineProblems(it, visible) }
+        assertEquals(emptyList<String>(), lost, "$label: 본문의 글이 사라졌다 — 보이는 글: $visible")
+    }
+
+    @Test
+    fun `알림 일곱 가지의 실제 꼴에서 본문의 모든 줄의 글이 보이는 글에 있다`() {
+        for ((label, notification) in kinds()) assertNoLineLost(label, notification, send(notification))
+    }
+
+    private val perturbedSummary = Notification("하루 요약 — 장애 2개", listOf(
+        "대상 4개: 장애 1, 정상 3",                                       // 차례가 다른 대상 수 줄 — 못 읽는다
+        "- svc-maint: 점검 중 — 배포 창 열림",                             // 모르는 상태 낱말
+        "- svc-nodur: 장애 — status 503",                                 // …째 가 없는 장애 줄
+        "- " + "아주긴대상이름".repeat(10) + ": 정상",                     // 아주 긴 이름
+        "- svc-empty: ",                                                  // 빈 값
+        "* svc-star: 정상",                                               // 목록 표시가 * 인 줄
+        "url: http://x:8080/a/b",                                         // 콜론이 여럿인 줄
+        "지난 24시간: 복구 1회, 접수한 사건 0건(반복이라 발송 안 함 0건)",  // DOWN n회 가 없다
+        "끝내 못 보낸 알림 0건",
+    ).joinToString("\n"), Notification.Severity.WARNING)
+
+    @Test
+    fun `문구를 조금씩 바꾼 본문에서도 어느 줄의 글도 사라지지 않는다`() {
+        val cases = listOf(
+            perturbedSummary,
+            Notification("하루 요약 — 모두 정상", "대상 3개: 정상 여럿, 장애 0, 확인 전 0\n- svc-a: 정상\n지난 24시간: DOWN 0회, 복구 0회", Notification.Severity.INFO),
+            Notification("하루 요약 — 모두 정상", "오늘은 기록을 읽지 못했다 — 횟수 · 시간 · 발송 실패 수를 알 수 없다", Notification.Severity.INFO),
+            Notification("하루 요약 — 모두 정상", "", Notification.Severity.INFO),
+            Notification("응답 없음: 대상 2개", "- svc-p: 점검 중\n- svc-q: 장애 12분 0초째 — status 500 · 또 다른 설명", Notification.Severity.CRITICAL),
+        )
+        for (notification in cases) assertNoLineLost(notification.title + " / " + notification.body.take(20), notification, send(notification))
+    }
+
+    // ---------- 2. 지어내지 않는다 ----------
+
+    private val countLabels = listOf("정상", "장애", "확인 전")
+
+    /** 숫자 카드 — 가장 안쪽 칸의 글이 "<수> <낱말>" 또는 "<낱말> <수>" */
+    private fun cards(html: String): Map<String, String> {
+        val found = linkedMapOf<String, String>()
+        val label = "(정상|장애|확인 전|DOWN.*?)"
+        for (cell in HtmlLook.cells(html)) {
+            val numberFirst = Regex("^(\\d+) $label$").matchEntire(cell)
+            val labelFirst = Regex("^$label (\\d+)$").matchEntire(cell)
+            when {
+                numberFirst != null -> found[key(numberFirst.groupValues[2])] = numberFirst.groupValues[1]
+                labelFirst != null -> found[key(labelFirst.groupValues[1])] = labelFirst.groupValues[2]
+            }
+        }
+        return found
+    }
+
+    private fun key(label: String) = if (label.startsWith("DOWN")) "DOWN" else label.trim()
+
+    private fun expectedCards(body: String): Map<String, String> {
+        val expected = linkedMapOf<String, String>()
+        body.lines().firstNotNullOfOrNull { Regex("^대상 \\d+개: 정상 (\\d+), 장애 (\\d+), 확인 전 (\\d+)$").matchEntire(it) }?.let {
+            expected["정상"] = it.groupValues[1]; expected["장애"] = it.groupValues[2]; expected["확인 전"] = it.groupValues[3]
+        }
+        body.lines().firstOrNull { it.startsWith("지난 24시간:") }?.let { line ->
+            Regex("DOWN (\\d+)회").find(line)?.let { expected["DOWN"] = it.groupValues[1] }
+        }
+        return expected
+    }
+
+    private fun summaryBody(up: Int, down: Int, unknown: Int, downs: Int) = buildList {
+        add("대상 ${up + down + unknown}개: 정상 $up, 장애 $down, 확인 전 $unknown")
+        repeat(up) { add("- up-$it: 정상") }
+        repeat(down) { add("- down-$it: 장애 ${it + 3}분 0초째 — status 502 · 24시간 DOWN 1회, 합계 ${it + 3}분 0초") }
+        repeat(unknown) { add("- unknown-$it: 확인 전") }
+        add("지난 24시간: DOWN ${downs}회, 복구 ${downs - down}회, 접수한 사건 0건(반복이라 발송 안 함 0건)")
+        add("끝내 못 보낸 알림 0건")
+        add("지금 보관 중인 미발송 알림 0건")
+    }.joinToString("\n")
+
+    @Test
+    fun `하루 요약의 숫자 카드는 본문의 그 줄의 수와 같다 - 2 1 1 2 와 5 0 3 7`() {
+        val real = dailySummary()
+        val realExpected = expectedCards(real.body)
+        assertEquals(4, realExpected.size, "준비: 실제 하루 요약에서 대상 수 줄과 DOWN 수를 읽지 못했다: ${real.body}")
+        assertEquals(realExpected, cards(send(real)), "실제 하루 요약의 카드가 본문의 수와 다르다")
+
+        for ((up, down, unknown, downs) in listOf(listOf(2, 1, 1, 2), listOf(5, 0, 3, 7))) {
+            val body = summaryBody(up, down, unknown, downs)
+            val expected = mapOf("정상" to "$up", "장애" to "$down", "확인 전" to "$unknown", "DOWN" to "$downs")
+            assertEquals(expected, cards(send(Notification("하루 요약 — 장애 ${down}개", body, Notification.Severity.WARNING))), "카드가 본문의 수($expected)와 다르다")
+        }
+    }
+
+    @Test
+    fun `대상 수 줄을 못 읽으면 그 수의 카드가 없고 DOWN 수가 없으면 DOWN 카드가 없다`() {
+        val html = send(perturbedSummary)
+        val cards = cards(html)
+        assertEquals(emptyList<String>(), cards.keys.filter { it in countLabels }, "못 읽은 대상 수 줄로 카드를 지어냈다: $cards")
+        assertFalse(cards.containsKey("DOWN"), "본문에 DOWN 수가 없는데 DOWN 카드가 있다: $cards")
+        val visible = HtmlLook.visibleText(html)
+        assertFalse(visible.contains("확인 전"), "본문에 '확인 전'이 없는데 보이는 글에 있다(지어낸 카드 · 칩)")
+        assertFalse(visible.contains("DOWN"), "본문에 'DOWN'이 없는데 보이는 글에 있다")
+        for (invented in listOf("%", "가동률", "가동")) assertFalse(visible.contains(invented), "본문에 없는 '$invented' 가 있다")
+
+        val notNumbers = send(Notification("하루 요약 — 모두 정상", "대상 3개: 정상 여럿, 장애 0, 확인 전 0\n- svc-a: 정상", Notification.Severity.INFO))
+        assertEquals(emptyList<String>(), cards(notNumbers).keys.filter { it in countLabels }, "수가 아닌 대상 수 줄로 카드를 지어냈다")
+        assertEquals(emptyMap<String, String>(), cards(send(Notification("하루 요약 — 모두 정상", "", Notification.Severity.INFO))), "빈 본문에 카드가 있다")
+    }
+
+    @Test
+    fun `하루 요약이 아닌 알림에는 숫자 카드가 없고 복구의 끊긴 시간은 본문의 값 그대로다`() {
+        for ((label, notification) in kinds().filterKeys { it != "daily_summary" }) {
+            val html = send(notification)
+            assertEquals(emptyMap<String, String>(), cards(html), "$label: 하루 요약이 아닌데 숫자 카드가 있다")
+            if (label == "monitor_up") {
+                val value = notification.body.removePrefix("끊긴 시간 ")
+                val shown = HtmlLook.cells(html).filter { it.contains("끊긴 시간") }
+                    .map { it.replace("끊긴 시간", "").trim() }.filter { it.isNotEmpty() }
+                assertTrue(shown.all { it == value }, "끊긴 시간 카드의 값이 본문($value)과 다르다: $shown")
+            }
+        }
+    }
+
+    // ---------- 3. 읽어 낸 꾸밈 ----------
+
+    /** 대상 이름마다 그 이름 뒤 · 다음 대상 이름 앞에 있는 상태 칩(잎 요소의 글이 정확히 정상 · 장애 · 확인 전) */
+    private fun chipsByTarget(html: String, names: List<String>): Map<String, List<String>> {
+        val positions = mutableListOf<Int>()
+        var from = 0
+        for (name in names) {
+            val at = html.indexOf(name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"), from)
+            assertTrue(at >= 0, "대상 이름 '$name' 이 HTML 에 차례대로 없다")
+            positions += at; from = at + name.length
+        }
+        val chips = HtmlLook.leaves(html).filter { it.text in states }
+        return names.indices.associate { index ->
+            val end = positions.getOrElse(index + 1) { html.length }
+            names[index] to chips.filter { it.at > positions[index] && it.at < end }.map { it.text }
+        }
+    }
+
+    @Test
+    fun `하루 요약에서 대상마다 상태 칩의 낱말이 그 줄의 상태와 같다`() {
+        for (body in listOf(summaryBody(2, 1, 1, 2), dailySummary().body)) {
+            val targetLines = body.lines().filter { it.startsWith("- ") }
+            val names = targetLines.map { it.removePrefix("- ").substringBefore(": ") }
+            val chips = chipsByTarget(send(Notification("하루 요약 — 장애 1개", body, Notification.Severity.WARNING)), names)
+            for (line in targetLines) {
+                val name = line.removePrefix("- ").substringBefore(": ")
+                val state = states.first { line.substringAfter(": ").startsWith(it) }
+                assertEquals(listOf(state), chips[name], "'$line' 의 칩이 '$state' 하나가 아니다")
+            }
+        }
+    }
+
+    @Test
+    fun `장애 묶음에서는 대상마다 장애 칩이 붙고 다른 상태 칩은 붙지 않는다`() {
+        val notification = kinds().getValue("monitor_down 묶음")
+        val names = listOf("front", "backend", "observe")
+        val chips = chipsByTarget(send(notification), names)
+        for (name in names) assertEquals(listOf("장애"), chips[name], "'$name' 의 칩이 '장애' 하나가 아니다(사유의 '정상이 아닌' 같은 낱말로 칩을 만들면 안 된다)")
+    }
+
+    @Test
+    fun `읽지 못한 상태의 줄에는 칩을 붙이지 않고 지속 시간이 없는 장애 줄에는 다른 상태 칩이 붙지 않는다`() {
+        val chips = chipsByTarget(send(perturbedSummary), listOf("svc-maint", "svc-nodur", "아주긴대상이름".repeat(10), "svc-empty"))
+        assertEquals(emptyList<String>(), chips["svc-maint"], "모르는 상태('점검 중')에 칩을 지어냈다")
+        assertTrue(chips.getValue("svc-nodur").all { it == "장애" }, "'장애 — …' 줄에 다른 칩: ${chips["svc-nodur"]}")
+        assertEquals(listOf("정상"), chips["아주긴대상이름".repeat(10)], "긴 이름의 정상 줄의 칩")
+        assertEquals(emptyList<String>(), chips["svc-empty"], "빈 값에 칩을 지어냈다")
+    }
+
+    @Test
+    fun `장애 지속 시간은 굵게 그려진다`() {
+        val html = send(Notification("하루 요약 — 장애 1개", summaryBody(1, 1, 0, 1), Notification.Severity.WARNING))
+        assertTrue(HtmlLook.isBold(html, "3분 0초째"), "지속 시간 '3분 0초째' 가 굵은 요소에 바로 담기지 않았다")
+        assertTrue(HtmlLook.isBold(send(dailySummary()), "25분 0초째"), "실제 하루 요약의 '25분 0초째' 가 굵지 않다")
+    }
+
+    @Test
+    fun `심각도 배지의 낱말이 심각도와 같다 - 색만으로 말하지 않는다`() {
+        val badge = Regex("^(?:\\S\\s?)?(장애|경고|알림)$")
+        for ((severity, word) in listOf(Notification.Severity.CRITICAL to "장애", Notification.Severity.WARNING to "경고", Notification.Severity.INFO to "알림")) {
+            val words = HtmlLook.leaves(send(Notification("응답 없음: svc", "status 503", severity)))
+                .mapNotNull { badge.matchEntire(it.text)?.groupValues?.get(1) }.toSet()
+            assertEquals(setOf(word), words, "$severity 의 배지 낱말")
+        }
+    }
+
+    // ---------- 4. 앞의 불변식이 새 자리에서도 ----------
+
+    @Test
+    fun `읽어 낸 조각마다 무력화된다 - 대상 이름 상태 사유 제목 출처`() {
+        val hostileName = "<script>alert(1)</script>"
+        val cases = listOf(
+            Notification("하루 요약 — 장애 1개 \"<b>\" & 끝", listOf(
+                "대상 3개: 정상 1, 장애 1, 확인 전 1",
+                "- $hostileName: 정상<img src=x onerror=alert(1)>",
+                "- svc-\"q\"&: 장애 5분 0초째 — <img src=x onerror=alert(2)> · 24시간 DOWN 1회, 합계 5분 0초",
+                "- svc-u: 확인 전 \"<i>\"",
+                "지난 24시간: DOWN 1회, 복구 0회, 접수한 사건 0건(반복이라 발송 안 함 0건)",
+            ).joinToString("\n"), Notification.Severity.WARNING),
+            Notification("응답 없음: 대상 2개", "- $hostileName: status 502 & \"x\"\n- svc-b: <img src=x onerror=alert(3)>", Notification.Severity.CRITICAL),
+            Notification("[<b onmouseover=alert(4)>ci</b> & \"x\"] 배포 실패", "단계: <img src=x onerror=alert(5)>\n이미지를 <script>alert(6)</script> 올리지 못했다 & \"끝\"", Notification.Severity.WARNING),
+            Notification("복구: $hostileName", "끊긴 시간 3분 0초", Notification.Severity.INFO),
+        )
+        for (notification in cases) {
+            val html = send(notification)
+            val tags = HtmlLook.tags(html)
+            for (forbidden in listOf("alert(", "onerror", "onmouseover", "<script", "javascript:")) {
+                assertEquals(emptyList<String>(), tags.filter { it.contains(forbidden, ignoreCase = true) }, "${notification.title}: '$forbidden' 가 태그 · 속성이 됐다")
+            }
+            assertFalse(Regex("(?i)<img\\b").containsMatchIn(html), "${notification.title}: <img 가 있다")
+            assertEquals(emptyList<String>(), HtmlLook.bareAmpersands(html), "${notification.title}: 날 & 가 있다")
+            val visible = HtmlLook.visibleText(html)
+            for (piece in listOf(hostileName, "<img src=x onerror=alert(1)>", "<img src=x onerror=alert(2)>", "<img src=x onerror=alert(3)>",
+                    "<b onmouseover=alert(4)>ci</b> & \"x\"", "<img src=x onerror=alert(5)>", "<script>alert(6)</script>", "svc-\"q\"&", "\"<i>\"")) {
+                val inSource = notification.title.contains(piece) || notification.body.contains(piece)
+                if (inSource) assertTrue(visible.contains(piece), "${notification.title}: '$piece' 가 글자로 남지 않았다 — $visible")
+            }
+        }
+    }
+
+    @Test
+    fun `일곱 가지 모두 바깥 것을 부르지 않고 이미지가 없으며 조건부 주석 안에도 주소 스타일 스크립트가 없다`() {
+        for ((label, notification) in kinds()) {
+            val html = send(notification)
+            assertEquals(emptyList<String>(), HtmlLook.externalReferences(html), "$label: 바깥 것을 부른다")
+            assertFalse(Regex("(?i)<img\\b").containsMatchIn(html), "$label: <img 가 있다")
+            for (comment in HtmlLook.conditionalComments(html)) {
+                for (forbidden in listOf("http:", "https:", "//", "<style", "<script", "<link", "url(", "@import")) {
+                    assertFalse(comment.contains(forbidden, ignoreCase = true), "$label: 조건부 주석 안에 '$forbidden': $comment")
+                }
+            }
+            val subject = sender.mimeMessages.single().subject
+            val marker = when (notification.severity) {
+                Notification.Severity.CRITICAL -> "[장애]"; Notification.Severity.WARNING -> "[경고]"; Notification.Severity.INFO -> "[알림]"
+            }
+            assertEquals("$marker ${notification.title}".take(200), subject, "$label: 제목 줄이 지금과 다르다")
+        }
+    }
+}
