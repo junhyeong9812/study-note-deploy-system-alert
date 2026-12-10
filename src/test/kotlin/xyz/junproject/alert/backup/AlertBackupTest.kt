@@ -597,6 +597,106 @@ class AlertBackupTest {
         assertEquals("ok", health.json().path("status").asString(), health.text)
     }
 
+    /** 자리 이름과 자리 확인 주소를 주고 설정 하나를 더 얹어 띄운다 */
+    private fun startSlot(slot: String, proxy: FakeSlotProxy, extra: Map<String, String>): AlertInstance =
+        AlertInstance.start(AlertSetup(lab.dataPath, RevisionLab.SEED_YAML, lab.variables, lab.receiver, slot, proxy.url, extra)).also { extraInstances += it }
+
+    private fun scheduleInvalidAlerts(alert: AlertInstance) = backupFailures(alert).filter { textOf(it).contains("schedule_invalid") }
+    private fun scheduleInvalidSent() = lab.discordTexts().count { it.contains("schedule_invalid") }
+
+    @Test
+    fun `자리 이름이 있으면 틀린 cron 의 알림은 그 자리가 처음 감시를 맡은 때 한 번이고 대기 자리는 내지 않는다`(output: CapturedOutput) {
+        FakeSlotProxy().use { proxy ->
+            proxy.serving = "blue"
+            val bad = mapOf(BackupContract.CRON_VARIABLE to "0 10 4 * *")
+            val mark = output.toString().length
+            val blue = startSlot("blue", proxy, bad)
+            val green = startSlot("green", proxy, bad)
+            assertEquals(2, backupLogLines(newOutput(output, mark), "ERROR").size, "error 로그는 뜰 때 자리마다 한 줄")
+            assertEquals(0, scheduleInvalidAlerts(blue).size, "맡았는지 모르는 때(첫 바퀴 전)에 알렸다")
+
+            green.runRound()                                                        // 대기
+            assertEquals(0, scheduleInvalidAlerts(blue).size, "대기 자리가 알렸다")
+            assertEquals(0, scheduleInvalidSent())
+            blue.runRound()                                                         // 처음 맡는다
+            assertEquals(1, scheduleInvalidAlerts(blue).size, "맡은 자리가 알리지 않았다")
+            assertEquals(1, scheduleInvalidSent(), "알림이 한 건이 아니다")
+            repeat(3) { green.runRound(); blue.runRound() }
+            assertEquals(1, scheduleInvalidAlerts(blue).size, "바퀴를 더 돌렸더니 늘었다")
+            assertEquals(1, scheduleInvalidSent())
+
+            proxy.serving = "green"
+            blue.runRound()                                                         // 대기로 내려간다
+            assertEquals(1, scheduleInvalidAlerts(blue).size, "내려가는 자리가 알렸다")
+            green.runRound()                                                        // green 이 처음 맡는다
+            assertEquals(2, scheduleInvalidAlerts(blue).size, "뒤에 맡은 자리가 그때 한 번 알리지 않았다")
+            assertEquals(2, scheduleInvalidSent())
+            repeat(3) { blue.runRound(); green.runRound() }
+            proxy.serving = "blue"
+            repeat(2) { green.runRound(); blue.runRound() }                         // blue 가 다시 맡아도 처음이 아니다
+            assertEquals(2, scheduleInvalidAlerts(blue).size, "자리마다 처음 맡을 때 한 번이 아니다")
+            assertEquals(2, scheduleInvalidSent())
+            // 백업 예약은 어느 자리에도 없고 감시는 돈다
+            for (instance in listOf(blue, green)) assertEquals(listOf("0 0 9 * * *", "0 30 3 * * *"), BackupContract.cronExpressions(instance).sorted())
+            assertEquals("ok", blue.get("/health", secret = null).json().path("status").asString())
+        }
+    }
+
+    @Test
+    fun `자리 이름이 있는 한 자리만 떠도 틀린 cron 의 알림은 첫 바퀴에 한 건이다`() {
+        FakeSlotProxy().use { proxy ->
+            proxy.serving = "blue"
+            val blue = startSlot("blue", proxy, mapOf(BackupContract.CRON_VARIABLE to "0 10 4 * *"))
+            blue.runRound()
+            assertEquals(1, scheduleInvalidAlerts(blue).size)
+            assertEquals(1, scheduleInvalidSent())
+            blue.runRounds(3)
+            assertEquals(1, scheduleInvalidAlerts(blue).size, "바퀴마다 알렸다")
+            assertEquals(1, scheduleInvalidSent())
+        }
+    }
+
+    /** 스프링 부트 콘솔 줄의 메시지 부분(`… logger : 메시지`) */
+    private fun messageOf(line: String) = line.substringAfter(" : ", line)
+    private val backupName = Regex("alert-[0-9]{8}\\.db")
+
+    @Test
+    fun `앞날 이름이 서른이면 warn 한 줄에 수와 앞의 다섯까지만 싣는다`(output: CapturedOutput) {
+        val backupFolder = Files.createDirectories(folder.folder)
+        val future = (1..30).map { "alert-209901%02d.db".format(it) }
+        future.forEach { Files.writeString(backupFolder.resolve(it), "앞날") }
+        val alert = lab.start()
+        val mark = output.toString().length
+
+        BackupContract.backup(alert, noon)
+
+        val warns = backupLogLines(newOutput(output, mark), "WARN")
+        assertEquals(1, warns.size, "warn 줄: $warns")
+        val message = messageOf(warns.single())
+        val named = backupName.findAll(message).map { it.value }.toList()
+        assertTrue(named.size in 1..5, "실린 이름이 다섯을 넘거나 없다(${named.size}): $message")
+        assertTrue(named.all { it in future }, "앞날 이름이 아닌 것이 실렸다: $named")
+        assertTrue(Regex("(?<![0-9])30(?![0-9])").containsMatchIn(message), "수(30)가 없다: $message")
+        assertTrue(warns.single().length <= 400, "줄이 길다(${warns.single().length}자)")
+        assertEquals(future.toSet() + "alert-20261210.db", folder.backups(), "앞날 것이나 오늘의 사본이 지워졌다")
+    }
+
+    @Test
+    fun `앞날 이름이 둘이면 warn 한 줄에 둘 다 싣는다`(output: CapturedOutput) {
+        val backupFolder = Files.createDirectories(folder.folder)
+        val future = listOf("alert-20990101.db", "alert-20990102.db")
+        future.forEach { Files.writeString(backupFolder.resolve(it), "앞날") }
+        val alert = lab.start()
+        val mark = output.toString().length
+
+        BackupContract.backup(alert, noon)
+
+        val warns = backupLogLines(newOutput(output, mark), "WARN")
+        assertEquals(1, warns.size, "warn 줄: $warns")
+        val message = messageOf(warns.single())
+        for (name in future) assertTrue(message.contains(name), "$name 이 실리지 않았다: $message")
+    }
+
     // ---------------------------------------------------------------- 새지 않음
 
     @Test
