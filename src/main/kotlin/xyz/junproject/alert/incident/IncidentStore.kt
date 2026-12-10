@@ -12,7 +12,7 @@ import java.time.format.DateTimeFormatter
 /** 알린 일(또는 알리려던 일) 한 건 */
 data class Incident(
     val at: Instant,
-    val kind: String,          // monitor_down · monitor_up · monitor_still_down · event · summary · settings_change
+    val kind: String,          // monitor_down · monitor_up · monitor_still_down · event · summary · settings_change · backup_failed
     val key: String,           // 대상 이름 또는 이벤트 key
     val title: String,
     val detail: String,
