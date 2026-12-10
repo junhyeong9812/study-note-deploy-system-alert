@@ -5,11 +5,14 @@ import org.springframework.beans.factory.ObjectProvider
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
+import org.springframework.core.env.ConfigurableEnvironment
+import org.springframework.core.env.EnumerablePropertySource
 import org.springframework.core.io.Resource
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.datasource.SingleConnectionDataSource
 import org.springframework.mail.javamail.JavaMailSender
 import tools.jackson.databind.ObjectMapper
+import xyz.junproject.alert.backup.DatabaseBackup
 import xyz.junproject.alert.event.EventIntake
 import xyz.junproject.alert.incident.IncidentStore
 import xyz.junproject.alert.monitor.ActiveSlot
@@ -17,15 +20,17 @@ import xyz.junproject.alert.monitor.HttpMonitorProbe
 import xyz.junproject.alert.monitor.HttpServingSlotCheck
 import xyz.junproject.alert.monitor.MonitorRound
 import xyz.junproject.alert.monitor.MonitorTracker
-import xyz.junproject.alert.monitor.MonitorsFile
 import xyz.junproject.alert.notify.DiscordChannel
 import xyz.junproject.alert.notify.FallbackNotifier
 import xyz.junproject.alert.notify.MailChannel
 import xyz.junproject.alert.notify.NotificationChannel
 import xyz.junproject.alert.notify.SlackChannel
+import xyz.junproject.alert.settings.MonitorRevisions
 import xyz.junproject.alert.settings.TestSend
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Path
+import java.time.ZoneId
 
 /** 조립 — 환경변수에서 연결 정보를 읽어 구성 요소를 엮는다. 채널 주소 같은 비밀값은 로그에 내지 않는다. */
 @Configuration
@@ -83,20 +88,48 @@ class AlertConfiguration {
         return ActiveSlot(slot, HttpServingSlotCheck(slotProbeUrl))
     }
 
+    /**
+     * 감시 대상의 판. 주소 설정(`MONITOR_*_URL`)은 앱의 설정에서 읽는다 — 운영에서는 OS 환경 변수가 그 안에 든다.
+     * 고를 수 있는 이름은 뜰 때 한 번 정한다(설정은 다시 떠야 바뀐다).
+     */
+    @Bean
+    fun monitorRevisions(
+        environment: ConfigurableEnvironment,
+        objectMapper: ObjectMapper,
+        notifier: FallbackNotifier,
+        storeHolder: StoreHolder,
+        @Value("\${alert.monitors-file:classpath:monitors.yml}") monitorsFile: Resource,
+    ): MonitorRevisions {
+        val names = environment.propertySources.filterIsInstance<EnumerablePropertySource<*>>().flatMap { it.propertyNames.asList() }.toSet()
+        val lookup: (String) -> String? = { name -> environment.getProperty(name) }
+        return MonitorRevisions(storeHolder.store, MonitorRevisions.addressVariablesOf(names, lookup),
+            { monitorsFile.getContentAsString(StandardCharsets.UTF_8) }, lookup, notifier, objectMapper)
+    }
+
     @Bean
     fun monitorRound(
         objectMapper: ObjectMapper,
         notifier: FallbackNotifier,
         storeHolder: StoreHolder,
         activeSlot: ActiveSlot,
-        @Value("\${alert.monitors-file:classpath:monitors.yml}") monitorsFile: Resource,
+        revisions: MonitorRevisions,
     ): MonitorRound {
-        // 형식이 틀리거나 가리킨 환경변수가 없으면 여기서 예외 → 기동 실패(조용히 대상을 빼지 않는다)
-        val definitions = MonitorsFile.parse(monitorsFile.getContentAsString(StandardCharsets.UTF_8), System::getenv)
-        log.info("alert:alert:watching {} monitors: {}", definitions.size, definitions.joinToString(", ") { it.name })
-        return MonitorRound(definitions, HttpMonitorProbe(objectMapper), MonitorTracker(), notifier, storeHolder.store,
-            activeSlot = activeSlot)
+        // 판으로 뜨면 파일을 읽지 않는다. 파일로 떠야 하는데 형식이 틀리거나 가리킨 설정이 없으면 여기서 예외 → 기동 실패(조용히 대상을 빼지 않는다)
+        val monitorSet = revisions.startingSet()
+        log.info("alert:alert:watching {} monitors (revision {}): {}", monitorSet.definitions.size, monitorSet.revision ?: "file",
+            monitorSet.definitions.joinToString(", ") { it.name })
+        return MonitorRound(monitorSet.definitions, HttpMonitorProbe(objectMapper), MonitorTracker(), notifier, storeHolder.store,
+            activeSlot = activeSlot, monitorSet = monitorSet, monitorSetSource = revisions)
     }
+
+    /** `alert.db` 의 하루 백업 — 데이터 폴더(`alert.data-path` 의 부모) 아래 `backup/` 에 */
+    @Bean
+    fun databaseBackup(
+        storeHolder: StoreHolder,
+        notifier: FallbackNotifier,
+        @Value("\${alert.data-path:data/alert.db}") dataPath: String,
+    ) = DatabaseBackup(storeHolder.store, Path.of(dataPath).toAbsolutePath().parent.resolve(DatabaseBackup.FOLDER),
+        ZoneId.of(AlertSchedule.SUMMARY_ZONE), notifier)
 
     @Bean
     fun eventIntake(notifier: FallbackNotifier, storeHolder: StoreHolder) = EventIntake(notifier, storeHolder.store)

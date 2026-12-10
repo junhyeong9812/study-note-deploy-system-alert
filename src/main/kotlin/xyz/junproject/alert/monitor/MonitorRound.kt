@@ -16,17 +16,26 @@ import java.util.concurrent.TimeUnit
  * 감시 한 바퀴 — 모든 대상을 동시에 확인하고, 생긴 변화를 알린다.
  * 대상 하나가 느려도 다른 대상의 확인을 기다리게 하지 않고, 발송이 느려도 다음 바퀴를 붙잡지 않는다(발송은 발송기의 스레드가 한다).
  * 활성 자리일 때만 돈다([ActiveSlot]).
+ * 감시 목록은 도는 판([MonitorSet])에서 읽는다 — 바퀴를 시작할 때 [monitorSetSource] 가 정한 판으로 갈아 끼운다.
  */
 class MonitorRound(
-    val definitions: List<MonitorDefinition>,
+    definitions: List<MonitorDefinition>,
     private val probe: MonitorProbe,
     val tracker: MonitorTracker,
     private val notifier: FallbackNotifier,
     private val store: IncidentStore?,
     private val roundBudget: Duration = Duration.ofSeconds(10),
     private val activeSlot: ActiveSlot = ActiveSlot.always(),
-    private val clock: () -> Instant = Instant::now,
+    monitorSet: MonitorSet = MonitorSet(definitions),
+    private val monitorSetSource: MonitorSetSource? = null,
+    private val clock: () -> Instant = Instant::now,   // 끝에 둔다 — 기존 호출이 시계를 끝의 람다로 준다
 ) {
+    /** 도는 판 — 바꾸는 것은 바퀴 스레드뿐이고 읽는 쪽(HTTP · 요약)은 한 번 읽어 쓴다 */
+    @Volatile var monitorSet: MonitorSet = monitorSet
+        private set
+
+    val definitions: List<MonitorDefinition> get() = monitorSet.definitions
+
     private val log = LoggerFactory.getLogger("alert")
     private val states = ConcurrentHashMap<String, MonitorState>()
     private var holding = false            // 지금 감시를 맡고 있는가(대기 → 활성으로 바뀐 바퀴에 이어받기를 한다)
@@ -54,9 +63,12 @@ class MonitorRound(
             return
         }
         val now = clock()
+        // 판을 먼저 정한 뒤 이어받는다 — 다른 자리가 더한 대상의 DOWN 도 이어받게
+        monitorSetSource?.let { source -> switchTo(source.next(monitorSet)) }
         if (!holding) takeOver(now)
         restoreUndelivered(now)
-        val results = probeAll()
+        val definitions = monitorSet.definitions
+        val results = probeAll(definitions)
         if (!activeSlot.active) return   // 확인하는 사이 정리 알림을 받았다 — 이 결과로는 알리지 않는다
         val transitions = mutableListOf<MonitorTransition>()
         for (definition in definitions) {
@@ -71,6 +83,25 @@ class MonitorRound(
         recordChanges(transitions)
         announce(transitions, now)
         notifier.retryUndelivered()
+    }
+
+    /**
+     * 도는 판을 갈아 끼운다. 감시를 맡고 있으면 이름이 같은 대상의 상태는 그대로 잇고(주소 · 기준이 바뀌어도),
+     * 없어진 이름의 상태는 치우고, 새로 보이는 이름은 기록에 DOWN 이 남아 있으면 이어받는다(없으면 처음 상태).
+     * 맡기 전이면 이어받기([takeOver])가 새 목록으로 한다.
+     */
+    private fun switchTo(next: MonitorSet) {
+        val previous = monitorSet
+        if (next == previous) return
+        monitorSet = next
+        if (next.definitions == previous.definitions || !holding) return
+        val names = next.definitions.map { it.name }.toSet()
+        states.keys.retainAll(names)
+        val added = names - previous.definitions.map { it.name }.toSet()
+        if (added.isEmpty()) return
+        runCatching { store?.loadDownStates() }
+            .onFailure { log.warn("alert:alert:states of added monitors not loaded: {}", it.message) }
+            .getOrNull()?.forEach { (name, state) -> if (name in added) states[name] = state }
     }
 
     /**
@@ -110,12 +141,13 @@ class MonitorRound(
         if (!settled.isBefore(boundary)) restoreFinished = true   // 이어받은 시각까지의 기록을 모두 살폈다
     }
 
-    private fun probeAll(): Map<String, ProbeResult> {
+    private fun probeAll(definitions: List<MonitorDefinition>): Map<String, ProbeResult> {
         val results = ConcurrentHashMap<String, ProbeResult>()
         val executor = Executors.newVirtualThreadPerTaskExecutor()
         try {
             definitions.forEach { definition ->
-                executor.submit { results[definition.name] = runCatching { probe.check(definition) }.getOrElse { ProbeResult.failed(it.message ?: "확인 실패") } }
+                // 예외의 문구는 싣지 않는다 — 풀어 쓴 주소가 들어 있을 수 있다
+                executor.submit { results[definition.name] = runCatching { probe.check(definition) }.getOrElse { ProbeResult.failed("failed") } }
             }
             executor.shutdown()
             executor.awaitTermination(roundBudget.toMillis(), TimeUnit.MILLISECONDS)

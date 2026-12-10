@@ -20,7 +20,15 @@
 
 ## 감시 대상
 
-`src/main/resources/monitors.yml` 에 적는다. 주소는 적지 않고 서버 `.env` 의 환경변수로 가리킨다. 형식이 틀리거나 가리킨 환경변수가 없으면 뜨지 않는다 — **대상을 더한 판을 내기 전에 서버 `.env` 에 그 환경변수를 먼저 둔다**(예: `claude-runner` 는 `MONITOR_CLAUDE_RUNNER_URL`, `practice-runner` 는 `MONITOR_PRACTICE_RUNNER_URL`).
+감시 대상은 `alert.db` 의 **판(revision)** 으로 저장된다. 판 한 줄은 이름 · 주소 설정의 이름(`MONITOR_*_URL`) · 경로 · 정상의 기준(`status` · `components`)이고, 주소 = 그 설정의 값 + 경로다(경로는 치환하지 않는다). 어드민의 "알림 설정" 화면이 아래의 판 경로로 더하고 · 고치고 · 빼고 · 앞 판으로 되돌린다.
+
+- 판은 덧붙이기만 한다(누가 · 언제 · 목록 전체). 되돌리기는 앞 판의 목록으로 새 판을 만든다. 새 판은 **다음 감시 바퀴(30초 안)** 에 켜진다 — 그때 설정 변경 알림이 한 번 나가고(누가 · 더한 것 · 뺀 것 · 고친 것), 뺀 대상의 진행 중 장애는 "감시에서 뺌"으로 그 알림에 실린 채 닫힌다. 남는 대상의 연속 실패 수 · 진행 중 장애는 이어진다.
+- 주소 설정은 서버 `.env` 에 먼저 있어야 고를 수 있다(값이 비지 않은 http(s) 주소인 `MONITOR_*_URL` 만). 새 서비스를 감시하려면 `.env` 에 그 주소를 더하고 다시 띄운 뒤 화면에서 고른다.
+- 판이 하나도 없으면 처음 뜰 때 `src/main/resources/monitors.yml` 의 목록이 1번 판(씨앗)이 된다 — 파일의 모든 줄이 `${MONITOR_*_URL}` + 경로의 꼴일 때만(아니면 파일로 돌고 `GET /settings` 에 `emergency_reason = seed_unconvertible`).
+- **판이 있으면 `monitors.yml` 을 고쳐도 감시는 바뀌지 않는다** — 파일은 씨앗과 비상용이다. 저장소(`alert.db`)를 쓸 수 없거나 이 서버에서 풀리는 판이 없을 때만 파일로 돌고, 그 사실을 `GET /settings` 의 `emergency` · `emergency_reason` 에 드러낸다(`/health` 는 그대로). 판이 없을 때 파일의 형식이 틀리거나 가리킨 환경변수가 없으면 뜨지 않는다.
+- **판을 쓰기 전의 이미지로 되돌리면 감시 대상이 `monitors.yml` 의 목록으로 돌아간다**(옛 이미지는 판을 모른다) — 화면에서 더한 대상은 감시에서 빠지고 뺀 대상은 돌아온다. 되돌린 뒤 `GET /monitors` 로 목록을 확인한다.
+- 앞 이미지로 되돌렸다가 다시 올리면, 그 사이 남은 판 대상의 DOWN 기록을 이어받아 가짜 복구(또는 "아직 응답 없음") 알림이 나갈 수 있다 — 다시 올린 뒤에도 `GET /monitors` 로 목록과 상태를 확인한다.
+- 이름에 묶인 동작은 그대로다: `claude-runner` · `practice-runner` 는 `X-Caller-Service` 를 싣지 않는다(다른 이름으로 더한 바깥 대상에는 실린다).
 
 `claude-runner`(Claude 실행 자리의 `/health`)는 죽음 · 토큰 없음 · 장부 못 씀과, 실제 호출이 3번 이어서 실패한 상태(`claude_failing` — 토큰의 만료가 이렇게 드러난다)를 200 이 아닌 답으로 낸다.
 
@@ -34,8 +42,13 @@
 | `POST /events` | `X-Alert-Secret` | 다른 서버가 알릴 일을 보낸다: `{source, kind, severity, key, title, detail}`. 같은 `key` 는 10분에 한 번만 발송 |
 | `GET /monitors` | `X-Alert-Secret` | 대상별 현재 상태 |
 | `GET /incidents?limit=` | `X-Alert-Secret` | 알린 일의 기록(30일 보관) |
-| `GET /settings` | `X-Alert-Settings-Secret` | 지금 설정 — 감시 대상(이름 · 기준 · 가린 주소: 환경 변수 이름과 경로만) · 채널(종류 · 설정됨 · 순서) · 규칙 · 맡은 자리 여부. 비밀값 · 호스트 · IP · 포트는 내지 않는다 |
+| `GET /settings` | `X-Alert-Settings-Secret` | 지금 설정 — 감시 대상(이름 · 기준 · 가린 주소: 환경 변수 이름과 경로만 — 도는 판에서) · 채널(종류 · 설정됨 · 순서) · 규칙 · 맡은 자리 여부 · `revision`(도는 판, 파일로 돌면 null) · `latest_revision`(저장된 최신) · `emergency` · `emergency_reason` · `address_variables`(고를 수 있는 주소 설정의 이름). 비밀값 · 호스트 · IP · 포트는 내지 않는다 |
 | `POST /settings/test-send` | `X-Alert-Settings-Secret` | `{requested_by}`(200자까지). 설정된 채널마다 따로 한 번 시험 알림을 보내고 채널별 결과를 답한다. 사건 · 미발송 보관함에 남지 않는다. 두 자리를 합쳐 30초에 한 번(넘으면 429) |
+| `GET /settings/revisions` | `X-Alert-Settings-Secret` | 최근 50판(번호 내림차순): 번호 · 언제 · 누가 · 대상 수 · 앞 판과의 차이(더함 · 뺌 · 고침) · 적용 여부 |
+| `GET /settings/revisions/{id}` | `X-Alert-Settings-Secret` | 그 판의 목록(이름 · 주소 설정 · 경로 · 기준 · 가린 주소). 없으면 404 |
+| `POST /settings/revisions` | `X-Alert-Settings-Secret` | `{requested_by, base_revision, monitors[]}` — 새 판. `base_revision` 은 지금의 `latest_revision`(판이 없으면 0) — 다르면 409 `stale_revision`. 틀린 칸은 422 `errors[]`(index · field · code) — 아무것도 저장하지 않는다. 같은 목록이면 422 `no_change` |
+| `POST /settings/revisions/{id}/restore` | `X-Alert-Settings-Secret` | `{requested_by, base_revision}` — 그 판의 목록으로 새 판(검사는 새 판과 같다) |
+| `POST /settings/monitors/probe` | `X-Alert-Settings-Secret` | `{address_variable, path, expect}` — 한 번 불러 본 결과 `{healthy, reason}`(기한 3초 · 저장 · 알림 없음). 이 자리에서 5초에 한 번(넘으면 429) |
 | `POST /admin/drain` | 자리의 로컬 포트로만 | 무중단 배포의 정리 알림 — 구 자리가 곧바로 감시를 내려놓는다 |
 
 ## 무중단 배포와 활성 자리
@@ -55,7 +68,53 @@
 - 알림은 채널마다 그 채널의 꼴로 꾸며 나간다 — 디스코드는 임베드(심각도 색 · "이름: 값" 줄은 칸), 슬랙은 블록, 메일은 HTML(글자 본문을 함께 싣는다). 채널의 한도를 넘는 글은 자르고 잘렸다고 적는다. 바깥에서 온 글은 멘션과 링크로 풀리지 않게 막는다(디스코드는 멘션을 끄고 `\ [ ]` 를 막는다 — 상대 시각 `<t:…>` · 채널 알약 · 작은 글 · 스포일러 같은 꾸밈은 그대로 그려진다, 핑은 나가지 않는다 · 슬랙은 `& < >` 를 막고 자동 풀기를 끈다). 채널이 꾸민 본문을 400 으로 거절하면 같은 채널에 글자 본문으로 한 번 다시 보낸다(그 밖의 실패에는 다시 보내지 않는다). 메일의 HTML 을 만들다 실패하면 글자 메일로 보낸다.
 - 모든 채널이 실패한 알림은 버리지 않고 보관했다가 다음 바퀴에 다시 보낸다(상한 200건, 넘으면 오래된 것부터 버리고 error 로그). 재시작해도 최근 24시간의 미발송 건은 기록에서 되살린다.
 - 채널 주소 같은 비밀값은 서버 `.env` 에만 둔다. `.env.example` 에 항목 이름이 있다.
-- `/settings` 두 경로는 여럿이 쓰는 `ALERT_SECRET` 이 아니라 `ALERT_SETTINGS_SECRET`(어드민과 알림 서버만)으로 연다. 비어 있으면 늘 거절하고, 앱과 다른 경로는 그대로 돈다.
+- `/settings` 경로들은 여럿이 쓰는 `ALERT_SECRET` 이 아니라 `ALERT_SETTINGS_SECRET`(어드민과 알림 서버만)으로 연다. 비어 있으면 늘 거절하고, 앱과 다른 경로는 그대로 돈다. 판을 만들거나 되돌리는 것도 이 비밀값으로만 된다.
+- 감시의 실패 사유는 상태 코드와 대상이 답한 상태 글 · 구성 요소의 이름 · 시간 제한 문구, 아니면 고정 낱말(`unreachable` · `failed`)이다 — 예외의 문구(풀어 쓴 주소가 들 수 있다)는 싣지 않는다.
+
+## 백업 (`alert.db`)
+
+- **어디에 · 언제 · 몇 개**: 매일 04:10(KST) 감시를 맡은 자리가 데이터 폴더(`ALERT_DATA_PATH` 의 폴더 — 운영은 `./data`)의 `backup/alert-YYYYMMDD.db`(날짜는 KST)에 사본을 만든다. 그날의 사본과 그보다 앞의 날짜 여섯, 모두 일곱 개를 남긴다. 지우는 것은 `backup/` 바로 안의 `alert-YYYYMMDD.db` 꼴 평범한 파일뿐이다(다른 이름 · 하위 폴더 · 링크는 그대로). 같은 날 다시 돌면 그날의 파일을 갈아 쓴다.
+- 사본은 도는 중의 일관된 모습이다(SQLite `VACUUM INTO` — 커밋된 것만). 임시 이름(`.alert-YYYYMMDD.db.<무작위>.tmp`)에 다 쓰고, 따로 열어 **적용된 판이 한 줄 이상** 읽히는지 본 뒤에 그날의 이름으로 바꾼다 — 반쯤 쓴 파일이나 확인에서 떨어진 사본은 그날의 이름을 얻지 못하고, 같은 날의 앞 사본은 그대로 남는다.
+- 실패는 error 로그 한 줄(실패마다)과 알림 한 건(사건 `backup_failed` — 같은 날은 한 번)으로 드러나고, 감시와 기록은 그대로 돈다. 대기 자리는 하지 않고, 저장소 없이 뜬 자리는 warn 한 줄로 건너뛴다. 로그 · 알림에는 갈래 낱말과 `backup/` 아래의 이름만 실린다(절대 경로 · 예외의 문구 없음).
+- **끄는 법 · 시각 바꾸기**: `.env` 에 `ALERT_BACKUP_CRON=`(빈 값) 또는 `ALERT_BACKUP_CRON=-` 이면 끔, `ALERT_BACKUP_CRON=0 10 4 * * *` 꼴(여섯 칸: 초 분 시 일 월 요일 · KST)이면 그 시각. 다시 띄워야 반영된다. 꼴이 틀린 값(다섯 칸 등)이면 알림 서버는 뜨고 백업만 예약되지 않는다 — error 한 줄(뜰 때 · 자리마다)과 `schedule_invalid` 알림 한 건(그 자리가 처음 감시를 맡을 때 · 떠 있는 동안 한 번).
+
+### 도는지 확인하는 법
+
+- `ls -l data/backup/` — 오늘(KST) 날짜의 `alert-YYYYMMDD.db` 가 있고 시각이 04:10 무렵인가, 일곱 개 안팎인가.
+- 로그: `docker logs alert-app-blue 2>&1 | grep 'backup written'`(맡은 자리의 이름으로) — `backup written: backup/alert-YYYYMMDD.db (kept 7 · removed n)`.
+- **백업이 아예 돌지 않은 날은 알림이 없다**(예약이 꺼짐 · 맡은 자리가 그 시각에 없었음 · 앱이 죽어 있었음). 실패 알림이 없다는 것이 백업이 됐다는 뜻은 아니다 — 가끔 위의 둘로 본다.
+
+### 실패 알림의 갈래별로 볼 것
+
+| 갈래 | 뜻 | 볼 것 |
+|---|---|---|
+| `folder_unwritable` | `backup/` 을 만들 수 없다 | `data/` 의 권한 · `backup` 이라는 이름의 파일이 막고 있지 않은가 |
+| `copy_failed` | 사본을 쓰지 못했다 | 디스크 여유(`df -h`) · `backup/` 의 쓰기 권한 · `alert.db` 가 열리는가 |
+| `copy_unreadable` | 쓴 사본에서 적용된 판이 읽히지 않는다 | 원본에 적용된 판이 있는가(`GET /settings` 의 `revision` · `emergency_reason`) · 원본이 깨지지 않았는가 |
+| `rename_failed` | 다 쓴 사본을 그날의 이름으로 바꾸지 못했다 | 그날의 이름에 폴더 등 다른 것이 있지 않은가 · 권한 |
+| `cleanup_failed` | **사본은 만들었고** 옛 사본을 지우지 못했다 | `backup/` 안 파일의 주인 · 권한 · 사본이 쌓이는 디스크 |
+| `schedule_invalid` | `ALERT_BACKUP_CRON` 의 꼴이 틀려 예약되지 않았다(알림은 그 자리가 처음 감시를 맡을 때 한 번 — error 로그는 뜰 때) | `.env` 의 값을 여섯 칸으로 고치고 다시 띄운다 |
+
+- warn `copies named after today`: 오늘보다 앞날인 이름(서버 시계가 앞섰던 흔적 · 손으로 둔 파일 · 날짜로 읽히지 않는 여덟 자리)의 사본이 있다. 일곱에 세지도 지우지도 않는다 — 필요 없으면 손으로 지운다.
+- warn `is a symbolic link`: `backup/` 이 링크다. 사본은 링크 너머에 만들지만 정리하지 않는다(링크 너머의 파일을 지우지 않는다) — 사본이 쌓이므로 링크를 풀거나 손으로 지운다.
+- 사본을 쓰던 중에 프로세스가 죽으면 `backup/.alert-*.tmp` 가 남는다. 저절로 지우지 않으므로 손으로 지운다(쓰는 중이 아닐 때 — 04:10 무렵을 피해).
+
+### 되살리는 법
+
+배포 중이 아닐 때 한다. 멈춰 있는 동안 집 밖의 감시자(엣지)가 알림 서버 끊김을 알린다 — 그 알림은 이 작업 때문이다.
+
+1. 지금 떠 있는 자리를 적어 두고(`docker ps --filter name=alert-app`) 멈춘다 — `docker compose stop alert-blue alert-green`.
+2. 원본 세 파일 `alert.db` · `alert.db-wal` · `alert.db-shm` 을 **함께** 다른 곳으로 옮겨 둔다(컨테이너가 root 라 `sudo`). `-wal` · `-shm` 을 남겨 두면 옛 일지가 사본 위에 얹힌다.
+   `sudo mkdir -p data/replaced && sudo mv data/alert.db data/alert.db-wal data/alert.db-shm data/replaced/`(없는 파일은 빼고)
+3. 고른 사본을 복사하고 주인 · 권한을 옮겨 둔 원본과 같게 맞춘다:
+   `sudo cp data/backup/alert-YYYYMMDD.db data/alert.db && sudo chown --reference=data/replaced/alert.db data/alert.db && sudo chmod --reference=data/replaced/alert.db data/alert.db`
+4. **1에서 멈춘 그 컨테이너만** 그대로 다시 시작한다(`docker compose start alert-blue` 처럼 — `up -d` 는 `IMAGE_TAG` 없이 부르면 배포된 판이 아닌 이미지로 컨테이너를 다시 만들 수 있다. 두 자리를 함께 띄우지 않는다. 자리를 바꾸는 것은 ci-cd 저장소 README 의 "무중단 배포" 절차로). 그 사본에 **적용된 최신 판**의 감시 대상으로 뜨고, 사본 뒤에 생긴 판 · 사건 · 상태는 없다(`GET /settings` 의 `revision` · `GET /monitors` 로 확인).
+
+### 디스크와 한계
+
+- 디스크: DB 크기 × 7, 쓰는 동안은 임시 사본 하나가 더(× 8).
+- 사본은 같은 디스크(같은 볼륨)에 있다 — 디스크가 통째로 죽거나 서버를 잃으면 함께 잃는다. 다른 서버로 옮기는 것은 아직 없다.
+- 원본이 비거나 잘못된 채로(적용된 판은 있지만 기록이 사라진 DB 등) 일주일이 지나면 좋은 사본이 모두 밀려난다 — 이상을 알게 되면 먼저 `backup/` 의 사본을 다른 곳에 복사해 둔다.
 
 ## 구동
 

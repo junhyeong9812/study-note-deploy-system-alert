@@ -1,10 +1,15 @@
 package xyz.junproject.alert.monitor
 
 import tools.jackson.databind.ObjectMapper
+import java.net.ConnectException
 import java.net.URI
+import java.net.UnknownHostException
 import java.net.http.HttpClient
+import java.net.http.HttpConnectTimeoutException
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
+import java.nio.channels.UnresolvedAddressException
 import java.time.Duration
 
 /** 대상 하나를 한 번 확인한다 */
@@ -39,11 +44,17 @@ class HttpMonitorProbe(
             else -> ProbeResult.HEALTHY
         }
     } catch (error: java.util.concurrent.TimeoutException) {
-        ProbeResult.failed("${timeout.seconds}초 안에 응답이 끝나지 않았다")
+        ProbeResult.failed(timedOut())
     } catch (error: Exception) {
-        val cause = (error as? java.util.concurrent.ExecutionException)?.cause ?: error
-        ProbeResult.failed(cause.message?.take(120) ?: cause.javaClass.simpleName)
+        // 예외의 문구는 싣지 않는다 — 주소를 읽지 못한 예외 · 연결 실패의 문구에는 풀어 쓴 주소(IP · 포트)가 든다
+        ProbeResult.failed(when ((error as? java.util.concurrent.ExecutionException)?.cause ?: error) {
+            is HttpConnectTimeoutException, is ConnectException, is UnknownHostException, is UnresolvedAddressException -> "unreachable"
+            is HttpTimeoutException -> timedOut()
+            else -> "failed"
+        })
     }
+
+    private fun timedOut() = "${timeout.seconds}초 안에 응답이 끝나지 않았다"
 
     /** 실패 응답 본문에 status 문자열이 있으면 이유로 덧붙인다(예: llm 의 model_missing·ollama_unreachable) */
     private fun describe(body: String): String = try {
