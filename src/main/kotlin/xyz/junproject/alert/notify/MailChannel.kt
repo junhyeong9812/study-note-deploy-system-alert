@@ -1,8 +1,10 @@
 package xyz.junproject.alert.notify
 
+import jakarta.mail.MessagingException
 import jakarta.mail.internet.MimeBodyPart
 import jakarta.mail.internet.MimeMultipart
 import org.slf4j.LoggerFactory
+import org.springframework.mail.MailParseException
 import org.springframework.mail.SimpleMailMessage
 import org.springframework.mail.javamail.JavaMailSender
 import org.springframework.mail.javamail.MimeMessageHelper
@@ -41,14 +43,21 @@ class MailChannel(
             })
             return
         }
-        val message = sender.createMimeMessage()
-        MimeMessageHelper(message, Charsets.UTF_8.name()).apply {
-            setFrom(from)
-            setTo(to)
-            setSubject(subject)
+        // 조립의 실패(틀린 주소 설정 등)는 글자 메일 길(SimpleMailMessage → MimeMailMessage)과 같은 MailParseException 으로 —
+        // 시험 발송의 사유(mail_failed)가 길에 따라 바뀌지 않게
+        val message = try {
+            sender.createMimeMessage().also { message ->
+                MimeMessageHelper(message, Charsets.UTF_8.name()).apply {
+                    setFrom(from)
+                    setTo(to)
+                    setSubject(subject)
+                }
+                // 글자가 앞 · HTML 이 뒤 — alternative 에서는 뒤의 것을 더 낫다고 보고 그릴 수 있는 앱은 HTML 을 그린다
+                message.setContent(MimeMultipart("alternative", textPart(notification.asText(), "plain"), textPart(html, "html")))
+            }
+        } catch (error: MessagingException) {
+            throw MailParseException(error)
         }
-        // 글자가 앞 · HTML 이 뒤 — alternative 에서는 뒤의 것을 더 낫다고 보고 그릴 수 있는 앱은 HTML 을 그린다
-        message.setContent(MimeMultipart("alternative", textPart(notification.asText(), "plain"), textPart(html, "html")))
         sender.send(message)
     }
 

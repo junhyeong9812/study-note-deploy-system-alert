@@ -181,7 +181,7 @@ class SlackChannel(webhookUrl: String, objectMapper: ObjectMapper, timeout: Dura
         val blocks = mutableListOf<Map<String, Any>>(header)
         blocks += sections.take(room)
         if (sections.size > room) {
-            blocks += mapOf("type" to "context", "elements" to listOf(mapOf("type" to "mrkdwn", "text" to TRUNCATION_NOTE)))
+            blocks += mapOf("type" to "context", "elements" to listOf(mrkdwn(TRUNCATION_NOTE)))
         }
         return mapOf("text" to fallbackText(notification), "blocks" to blocks)
     }
@@ -190,11 +190,17 @@ class SlackChannel(webhookUrl: String, objectMapper: ObjectMapper, timeout: Dura
 
     private fun fallbackText(notification: Notification) = fit("${marker(notification)} ${notification.asText()}", TEXT_LIMIT, ::slackEscape)
 
-    private fun section(text: String) = mapOf("type" to "section", "text" to mapOf("type" to "mrkdwn", "text" to text))
+    private fun section(text: String) = mapOf("type" to "section", "text" to mrkdwn(text))
+
+    /**
+     * mrkdwn 글 객체 — `verbatim: true` 로 슬랙의 자동 풀기를 끈다. 기본(false)이면 맨 글자 `@here` · `@channel` · `#채널` 이
+     * 멘션 · 채널 링크로 풀린다(공식 문서: "special mentions like @here become notifications"). 블록의 모든 mrkdwn 은 이것으로 만든다.
+     */
+    private fun mrkdwn(text: String) = mapOf("type" to "mrkdwn", "text" to text, "verbatim" to true)
 
     private fun field(row: BodyLine.Row): Map<String, Any> {
         val name = "*${fit(row.name, Int.MAX_VALUE, ::slackEscape)}*\n"      // 이름은 40자 안이다(bodyLines)
-        return mapOf("type" to "mrkdwn", "text" to name + fit(row.value, FIELD_LIMIT - name.length, ::slackEscape))
+        return mrkdwn(name + fit(row.value, FIELD_LIMIT - name.length, ::slackEscape))
     }
 
     private companion object {
