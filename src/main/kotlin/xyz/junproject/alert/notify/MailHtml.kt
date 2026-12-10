@@ -78,20 +78,26 @@ private val STATE_VALUE = Regex("^(정상|장애|확인 전)(?: ((?:\\d+시간 \
 private val DOWN_GROUP_TITLE = Regex("^응답 없음: 대상 (\\d+)개$")
 private val RECOVERED_TITLE = Regex("^복구: (.+)$")
 private val RECOVERED_BODY = Regex("^끊긴 시간 (.+)$")
-private val SOURCE_TITLE = Regex("^\\[([^\\]]+)\\] (.+)$")
+/** 출처 칩으로 읽는 제목의 꼴 `[출처] 나머지` — 제목 안의 줄바꿈(LF · CR · U+2028 · U+2029 · U+0085)까지 나머지로 읽는다 */
+private val SOURCE_TITLE = Regex("(?s)^\\[([^\\]]+)\\] (.+)$")
 
 /**
- * 다른 서버가 보낸 사건인가 — 제목이 `[출처] …` 로 시작한다(EventIntake 가 붙인다). 감시의 꾸밈(숫자 카드 · 대상 줄의 점과 칩 ·
- * 굵은 지속 시간 · 복구 카드)은 알림 서버가 스스로 만든 알림에만 그린다 — 바깥 서버가 감시 요약처럼 보이는 메일을 만들지 못하게.
+ * 다른 서버가 보낸 사건인가 — 제목이 `[` 로 시작한다(EventIntake 가 `[출처] ` 를 붙인다). 출처 꼴로 읽히지 않는 `[broken …` · `[]` 도,
+ * 제목 가운데 줄바꿈이 있어도 사건이다. 감시의 꾸밈(숫자 카드 · 대상 줄의 점과 칩 · 굵은 지속 시간 · 복구 카드)은
+ * 알림 서버가 스스로 만든 알림에만 그린다 — 바깥 서버가 감시 요약처럼 보이는 메일을 만들지 못하게.
  * 판정은 이 한 곳에서 한다(Notification 에 알림의 종류를 담는 칸이 없어 제목의 꼴로 가른다).
  */
-private fun fromAnotherServer(notification: Notification) = SOURCE_TITLE.matches(notification.title)
+// 알림 서버가 스스로 만드는 제목(응답 없음: · 복구: · 아직 응답 없음: · 하루 요약 — · 시험 알림 · 설정 변경: · alert.db 백업 …)은 `[` 로 시작하지 않는다
+private fun fromAnotherServer(notification: Notification) = notification.title.startsWith("[")
+
+/** 하루 요약인가 — DailySummary.compose 가 만드는 제목 `하루 요약 — …` 의 꼴(숫자 카드 · 대상 줄을 읽는 알림) */
+private fun isDailySummary(notification: Notification) = notification.title.startsWith("하루 요약 — ")
 
 /** "이름: 값" 의 이름으로 보는 길이의 상한 — 이보다 긴 앞부분은 문장 속의 콜론으로 보고 문장으로 둔다 */
 private const val PAIR_NAME_LIMIT = 40
 
 /**
- * 줄 하나를 읽는다. [monitored] = 감시가 만든 알림(대상 줄을 읽는다) · [countLabel] = 카드로 쓴 대상 수 줄(이름표로 줄인다) ·
+ * 줄 하나를 읽는다. [monitored] = 대상 줄을 읽는 알림(하루 요약 · 장애 묶음) · [countLabel] = 카드로 쓴 대상 수 줄(이름표로 줄인다) ·
  * [downGroup] = 줄 수가 제목의 수와 맞는 장애 묶음(사유 줄도 장애 대상으로).
  */
 private fun readLine(line: String, monitored: Boolean, countLabel: Boolean, downGroup: Boolean): MailLine {
@@ -126,18 +132,20 @@ private fun readLine(line: String, monitored: Boolean, countLabel: Boolean, down
 private data class Card(val big: String, val label: String, val color: String)
 
 /**
- * 숫자 카드 — 하루 요약의 대상 수 줄과 `지난 24시간: DOWN n회` 를 실제로 읽었을 때만(못 읽으면 그 카드는 없고 그 줄은 원래 글로 남는다).
+ * 숫자 카드 — 하루 요약(제목 `하루 요약 — …`)의 대상 수 줄과 `지난 24시간: DOWN n회` 를 실제로 읽었을 때만(못 읽으면 그 카드는 없고 그 줄은 원래 글로 남는다).
  * 복구 알림은 제목의 대상 이름과 본문의 끊긴 시간 — 둘 다 읽었을 때만.
  */
 private fun cardsOf(notification: Notification, lines: List<String>): List<Card> {
     val cards = mutableListOf<Card>()
     if (fromAnotherServer(notification)) return cards
-    lines.firstNotNullOfOrNull { COUNT_LINE.matchEntire(it) }?.let { count ->
-        cards += Card(count.groupValues[2], "정상", TargetState.UP.color)
-        cards += Card(count.groupValues[3], "장애", TargetState.DOWN.color)
-        cards += Card(count.groupValues[4], "확인 전", "#344054")      // 0 의 흐린 색(MUTED)과 갈리게 한 단 짙게
+    if (isDailySummary(notification)) {
+        lines.firstNotNullOfOrNull { COUNT_LINE.matchEntire(it) }?.let { count ->
+            cards += Card(count.groupValues[2], "정상", TargetState.UP.color)
+            cards += Card(count.groupValues[3], "장애", TargetState.DOWN.color)
+            cards += Card(count.groupValues[4], "확인 전", "#344054")      // 0 의 흐린 색(MUTED)과 갈리게 한 단 짙게
+        }
+        lines.firstNotNullOfOrNull { DOWN_LINE.matchEntire(it) }?.let { cards += Card(it.groupValues[1], "DOWN (24시간)", TEXT) }
     }
-    lines.firstNotNullOfOrNull { DOWN_LINE.matchEntire(it) }?.let { cards += Card(it.groupValues[1], "DOWN (24시간)", TEXT) }
     if (cards.isEmpty()) {
         val target = RECOVERED_TITLE.matchEntire(notification.title)
         val downFor = lines.singleOrNull()?.let { RECOVERED_BODY.matchEntire(it) }
@@ -221,13 +229,14 @@ private fun StringBuilder.body(notification: Notification) {
         // 복구 카드는 본문 한 줄(끊긴 시간)을 그대로 담았다 — 그 줄을 다시 그리지 않는다
         if (cards.any { it.label == "끊긴 시간" }) return
     }
-    val monitored = !fromAnotherServer(notification)
     // 장애 묶음은 대상 줄 수가 제목의 N 과 같을 때만 — 사유에 줄바꿈이 들어 없는 대상이 생기지 않게
-    val downGroup = monitored && DOWN_GROUP_TITLE.matchEntire(notification.title)?.groupValues?.get(1)?.toIntOrNull() ==
+    val downGroup = !fromAnotherServer(notification) && DOWN_GROUP_TITLE.matchEntire(notification.title)?.groupValues?.get(1)?.toIntOrNull() ==
         lines.count { it.startsWith("- ") && it.contains(": ") }
     // 대상 수 줄은 카드로 쓴 첫 줄만 이름표로 — 둘째부터는 원래 글 그대로
     val countIndex = if (cards.isNotEmpty()) lines.indexOfFirst { COUNT_LINE.matches(it) } else -1
-    val read = lines.mapIndexed { index, line -> readLine(line, monitored, index == countIndex, downGroup) }
+    // 대상 줄(점 · 칩 · 지속 시간)로 읽는 것은 하루 요약과 줄 수가 맞는 장애 묶음의 본문뿐 — 그 밖의 '- x: 정상' 은 이름-값 줄로
+    val readsTargets = isDailySummary(notification) || downGroup
+    val read = lines.mapIndexed { index, line -> readLine(line, readsTargets, index == countIndex, downGroup) }
     if (read.isNotEmpty() && read.all { it is MailLine.Sentence }) {
         if (cards.isNotEmpty()) gap(20)
         callout(read.filterIsInstance<MailLine.Sentence>(), notification.severity)
