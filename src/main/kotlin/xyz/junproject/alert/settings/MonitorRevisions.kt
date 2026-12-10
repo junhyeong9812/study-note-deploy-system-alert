@@ -224,6 +224,7 @@ class MonitorRevisions(
         if (base != latest.toLong()) return RevisionOutcome.Stale(latest)
         val errors = requestedByErrors(requestedBy) + validate(monitors)
         if (errors.isNotEmpty()) return RevisionOutcome.Rejected(errors)
+        // 단순화: 같은 목록인지는 줄의 모음으로 견준다(차례 무시) — 차례만 바꾼 판은 no_change 로 거절된다(차이가 없어 빈 알림이 된다). 화면에서 차례를 바꿔야 하면 견주기를 고친다.
         if (latest > 0) {
             val current = runCatching { history.revisionRow(latest) }.getOrElse { return RevisionOutcome.Unavailable }
             if (current != null && linesOf(current).toSet() == monitors.toSet()) return RevisionOutcome.NoChange
