@@ -450,32 +450,187 @@ class AlertBackupTest {
         assertTrue(made.isNotEmpty() && made.all { it in names }, "예약이 돌아 오늘의 사본을 만들지 않았다: ${folder.entries()}")
     }
 
+    // ---------------------------------------------------------------- 더한 계약: 앞날 이름 · 지우기 경합 · 사본의 확인 · 심볼릭 링크 · 틀린 cron
+
+    @Test
+    fun `앞날 이름의 사본이 일곱 있어도 오늘의 사본은 남아 열리고 앞날 것은 그대로이며 warn 한 줄이다`(output: CapturedOutput) {
+        val backupFolder = Files.createDirectories(folder.folder)
+        val future = (1..7).map { "alert-2099010$it.db" }
+        future.forEach { Files.writeString(backupFolder.resolve(it), "앞날 $it") }
+        val alert = lab.start()
+        val mark = output.toString().length
+
+        BackupContract.backup(alert, noon)
+
+        assertEquals(future.toSet() + "alert-20261210.db", folder.backups(), "오늘의 사본이 지워졌거나 앞날 것이 지워졌다")
+        future.forEach { assertEquals("앞날 $it", Files.readString(backupFolder.resolve(it)), "앞날 사본이 바뀌었다: $it") }
+        folder.openCopy("alert-20261210.db", inspectRoot).use { copy ->
+            assertEquals("ok", integrityOf(copy))
+            assertTrue(appliedRevisionsOf(copy) >= 1, "오늘의 사본에 적용된 판이 없다")
+        }
+        val logged = newOutput(output, mark)
+        assertEquals(1, backupLogLines(logged, "WARN").size, "앞날 이름의 warn 줄:\n$logged")
+        assertEquals(0, backupLogLines(logged, "ERROR").size, "error 로 적었다:\n$logged")
+        assertEquals(emptyList<Any>(), backupFailures(alert), "실패 사건이 있다")
+    }
+
+    @Test
+    fun `앞날 이름 하나는 일곱에 세지 않아 여덟 날을 돌리면 진짜 사본 일곱이 남는다`() {
+        Files.writeString(Files.createDirectories(folder.folder).resolve("alert-99999999.db"), "앞날")
+        val alert = lab.start()
+        (1..8).forEach { BackupContract.backup(alert, Instant.parse("2026-12-0${it}T03:00:00Z")) }
+        assertEquals((2..8).map { "alert-2026120$it.db" }.toSet() + "alert-99999999.db", folder.backups(), "앞날 것을 셌거나 지웠다")
+        assertEquals("앞날", Files.readString(folder.folder.resolve("alert-99999999.db")))
+        assertEquals(emptyList<Any>(), backupFailures(alert), "실패 사건이 있다")
+    }
+
+    @Test
+    fun `일곱이 찬 폴더에서 두 자리가 함께 정리해도 실패 알림 · error 가 없고 남은 사본이 모두 열린다`(output: CapturedOutput) {
+        val blue = lab.start()
+        val green = lab.start()                                                     // 자리 이름 없음 — 둘 다 늘 맡는다
+        (1..7).forEach { BackupContract.backup(blue, Instant.parse("2026-12-0${it}T03:00:00Z")) }
+        assertEquals(7, folder.backups().size, "준비")
+        val mark = output.toString().length
+        // 바퀴마다 새 날 — 두 자리가 같은 가장 오래된 사본을 함께 지우려 한다(경합은 시점에 달려 있어 바퀴를 넉넉히 돈다)
+        for (day in 8..27) {
+            val now = LocalDate.of(2026, 12, day).atTime(12, 0).atZone(BackupContract.ZONE).toInstant()
+            val ready = CountDownLatch(1)
+            val executor = Executors.newFixedThreadPool(2)
+            try {
+                val runs = listOf(blue, green).map { instance -> executor.submit(Callable { ready.await(); BackupContract.backup(instance, now) }) }
+                ready.countDown()
+                runs.forEach { it.get(60, TimeUnit.SECONDS) }
+            } finally {
+                executor.shutdownNow()
+            }
+            val expected = (day - 6..day).map { BackupContract.fileName(LocalDate.of(2026, 12, it)) }.toSet()
+            assertEquals(expected, folder.entries(), "12-$day: 남은 사본(임시 파일 포함)")
+            assertEquals(emptyList<Any>(), backupFailures(blue), "12-$day: 지우기 경합이 실패 알림이 됐다")
+        }
+        assertEquals(emptyList<String>(), backupLogLines(newOutput(output, mark), "ERROR"), "error 로그가 있다")
+        for (name in folder.backups()) folder.openCopy(name, inspectRoot).use { copy ->
+            assertEquals("ok", integrityOf(copy), name)
+            assertTrue(appliedRevisionsOf(copy) >= 1, "$name 에 적용된 판이 없다")
+        }
+    }
+
+    @Test
+    fun `사본에 적용된 판이 없으면 copy_unreadable 로 실패하고 같은 날의 앞 사본은 그대로 남는다`(output: CapturedOutput) {
+        val alert = lab.start()
+        fillRecords(alert)
+        BackupContract.backup(alert, noon)                                          // 같은 날의 좋은 사본
+        val earlier = Files.readAllBytes(folder.folder.resolve("alert-20261210.db"))
+        lab.db().jdbc.update("UPDATE settings_revision SET applied_at = NULL")      // 원본에 적용된 판이 0줄 — 그 사본은 확인에서 떨어져야 한다
+        val failuresBefore = backupFailures(alert).size
+        val sentBefore = lab.receiver.bodies.size
+        val mark = output.toString().length
+
+        BackupContract.backup(alert, noon.plus(Duration.ofHours(2)))
+
+        val errors = backupLogLines(newOutput(output, mark), "ERROR")
+        assertEquals(1, errors.size, "error 로그 줄: $errors")
+        assertTrue(errors.single().contains("copy_unreadable"), "갈래가 copy_unreadable 이 아니다: ${errors.single()}")
+        val failures = backupFailures(alert)
+        assertEquals(failuresBefore + 1, failures.size, "실패 사건 한 건이 아니다")
+        assertTrue(textOf(failures.first()).contains("copy_unreadable"), "사건의 갈래: ${textOf(failures.first())}")
+        assertEquals(sentBefore + 1, lab.receiver.bodies.size, "알림 한 건이 아니다")
+        assertArrayEquals(earlier, Files.readAllBytes(folder.folder.resolve("alert-20261210.db")), "같은 날의 앞 사본이 바뀌었다")
+        assertEquals(setOf("alert-20261210.db"), folder.entries(), "임시 파일이 남았다")
+    }
+
+    @Test
+    fun `사본에 적용된 판이 없으면 그날의 이름이 생기지 않는다`() {
+        val alert = lab.start()
+        lab.db().jdbc.update("UPDATE settings_revision SET applied_at = NULL")
+        BackupContract.backup(alert, noon)
+        assertEquals(emptySet<String>(), folder.entries(), "확인에서 떨어진 사본이나 임시 파일이 남았다")
+        assertTrue(textOf(backupFailures(alert).single()).contains("copy_unreadable"), "갈래: ${backupFailures(alert)}")
+    }
+
+    @Test
+    fun `backup 이 심볼릭 링크면 사본은 링크 너머에 만들되 정리하지 않고 warn 한 줄이다`(output: CapturedOutput) {
+        val other = Files.createDirectories(dataDirectory.resolve("other"))
+        val old = (1..8).map { "alert-2020010$it.db" }
+        old.forEach { Files.writeString(other.resolve(it), "옛 $it") }
+        Files.createSymbolicLink(folder.folder, other)
+        val alert = lab.start()
+        val mark = output.toString().length
+
+        BackupContract.backup(alert, noon)
+
+        old.forEach { assertEquals("옛 $it", Files.readString(other.resolve(it)), "링크 너머의 파일을 지우거나 바꿨다: $it") }
+        assertTrue(Files.isRegularFile(other.resolve("alert-20261210.db")), "오늘의 사본이 링크 너머에 없다: ${other.toFile().list()?.toList()}")
+        assertEquals(old.toSet() + "alert-20261210.db", other.toFile().list()!!.toSet(), "링크 너머의 모습(임시 파일 포함)")
+        assertTrue(Files.isSymbolicLink(folder.folder), "링크를 바꿨다")
+        val logged = newOutput(output, mark)
+        assertEquals(1, backupLogLines(logged, "WARN").size, "심볼릭 링크의 warn 줄:\n$logged")
+        assertEquals(emptyList<Any>(), backupFailures(alert), "실패 사건이 있다")
+    }
+
+    @Test
+    fun `ALERT_BACKUP_CRON 이 - 이면 빈 값처럼 예약되지 않고 앱은 뜬다`() {
+        val alert = startWith(mapOf(BackupContract.CRON_VARIABLE to "-"))
+        assertEquals(200, alert.get("/health", secret = null).status)
+        val expressions = BackupContract.cronExpressions(alert)
+        assertEquals(listOf("0 0 9 * * *", "0 30 3 * * *"), expressions.sorted(), "백업 예약이 있다: $expressions")
+        assertEquals(emptyList<Any>(), backupFailures(alert), "끔을 실패로 알렸다")
+    }
+
+    @Test
+    fun `ALERT_BACKUP_CRON 의 꼴이 틀리면 앱은 뜨고 백업만 예약되지 않으며 error 한 줄과 schedule_invalid 알림 한 건이다`(output: CapturedOutput) {
+        val mark = output.toString().length
+        val alert = startWith(mapOf(BackupContract.CRON_VARIABLE to "0 10 4 * *"))   // 다섯 칸 — 스프링의 cron 은 여섯 칸
+        val expressions = BackupContract.cronExpressions(alert)
+        assertEquals(listOf("0 0 9 * * *", "0 30 3 * * *"), expressions.sorted(), "하루 요약 · 기록 삭제만 예약돼야 한다: $expressions")
+        val errors = backupLogLines(newOutput(output, mark), "ERROR")
+        assertEquals(1, errors.size, "error 로그 줄: $errors")
+        val failures = backupFailures(alert)
+        assertEquals(1, failures.size, "실패 사건: $failures")
+        assertTrue(textOf(failures.single()).contains("schedule_invalid"), "갈래: ${textOf(failures.single())}")
+        assertEquals(1, lab.discordTexts().count { it.contains("schedule_invalid") }, "알림 한 건이 아니다: ${lab.discordTexts()}")
+        // 감시는 그대로 돈다
+        lab.set("alpha", "/health", FakeTargets.Behavior.DOWN)
+        alert.runRounds(3)
+        assertEquals(listOf("alpha"), alert.incidentsOf("monitor_down").map { it.path("key").asString() }, "감시 바퀴가 돌지 않는다")
+        val health = alert.get("/health", secret = null)
+        assertEquals(200, health.status, health.text)
+        assertEquals("ok", health.json().path("status").asString(), health.text)
+    }
+
     // ---------------------------------------------------------------- 새지 않음
 
     @Test
-    fun `백업의 로그와 알림에 주소 · 비밀값 · 데이터 폴더 밖의 경로가 없다`(output: CapturedOutput) {
+    fun `백업의 로그 · 알림 · 사건에 주소 · 비밀값 · 절대 경로 · 예외의 문구가 없고 backup 아래의 이름만 싣는다`(output: CapturedOutput) {
         val alert = lab.start()
         fillRecords(alert)
         val mark = output.toString().length
         BackupContract.backup(alert, noon)                                          // 성공
         Files.move(folder.folder, dataDirectory.resolve("moved-away"))
-        Files.writeString(dataDirectory.resolve(BackupContract.FOLDER), "막음")
+        Files.writeString(dataDirectory.resolve(BackupContract.FOLDER), "막음")       // backup 자리를 파일로 막는다 — 예외 문구에는 이 절대 경로가 든다
         BackupContract.backup(alert, noon.plus(Duration.ofDays(1)))                  // 실패 — error 로그 · 알림
         val logged = newOutput(output, mark)
         assertTrue(backupLogLines(logged, "ERROR").isNotEmpty(), "준비: 실패가 로그에 없다")
         val failureTexts = lab.discordTexts().filter { backupWord.containsMatchIn(it) }
         assertTrue(failureTexts.isNotEmpty(), "준비: 실패 알림이 없다")
-        val failureIncidents = alert.incidents().filter { backupWord.containsMatchIn(it.path("title").asString() + it.path("detail").asString()) }
+        val failureIncidents = backupFailures(alert)
         assertTrue(failureIncidents.isNotEmpty(), "준비: 실패 사건이 없다")
+        val incidentTexts = failureIncidents.map { textOf(it) }
 
         val forbidden = lab.forbidden() + SettingsMarkers.secretValues + RevisionMarkers.SETTINGS_SECRET + RevisionMarkers.ALERT_SECRET
         assertEquals(emptyList<String>(), SettingsMarkers.leaks(logged, forbidden), "로그에 새었다")
-        for (text in failureTexts) assertEquals(emptyList<String>(), SettingsMarkers.leaks(text, forbidden), "알림에 새었다: $text")
-        for (incident in failureIncidents) assertEquals(emptyList<String>(), SettingsMarkers.leaks(incident.toString(), forbidden), "사건에 새었다: $incident")
+        for (text in failureTexts + incidentTexts) assertEquals(emptyList<String>(), SettingsMarkers.leaks(text, forbidden), "알림 · 사건에 새었다: $text")
 
-        val roots = listOf(dataDirectory.toString(), dataDirectory.toRealPath().toString())
+        // 데이터 폴더의 절대 경로 자체가 어디에도 없다(성공 · 실패 · 스택 포함 — 그 사이의 출력 전부)
+        val dataPaths = listOf(dataDirectory.toString(), dataDirectory.toRealPath().toString(), directory.toString())
+        for (path in dataPaths) {
+            assertFalse(logged.contains(path), "로그에 절대 경로 $path:\n$logged")
+            for (text in failureTexts + incidentTexts) assertFalse(text.contains(path), "알림 · 사건에 절대 경로 $path: $text")
+        }
+        // 백업을 말하는 줄과 알림에는 절대 경로처럼 보이는 것이 하나도 없고 예외의 문구도 없다
         val leveled = listOf("ERROR", "WARN", "INFO", "DEBUG").flatMap { backupLogLines(logged, it) }
-        for (line in leveled) assertEquals(emptyList<String>(), pathsOutside(line, roots), "로그에 데이터 폴더 밖의 경로: $line")
-        for (text in failureTexts) assertEquals(emptyList<String>(), pathsOutside(text, roots), "알림에 데이터 폴더 밖의 경로: $text")
+        for (text in leveled + failureTexts + incidentTexts) {
+            assertEquals(emptyList<String>(), absolutePathsIn(text), "절대 경로: $text")
+            for (phrase in listOf("Exception", "Not a directory", "File exists", "막음")) assertFalse(text.contains(phrase), "예외의 문구 '$phrase': $text")
+        }
     }
 }

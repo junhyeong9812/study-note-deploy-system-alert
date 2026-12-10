@@ -112,9 +112,20 @@ val backupWord = Regex("(?i)backup|백업")
 fun backupLogLines(text: String, level: String): List<String> =
     text.lines().filter { it.contains(" $level ") && backupWord.containsMatchIn(it) }
 
-/** 글 안의 절대 경로처럼 보이는 것들 */
+/** 글 안의 절대 경로처럼 보이는 것들(`backup/alert-….db` 같은 상대 이름은 앞 글자가 붙어 있어 걸리지 않는다) */
 private val absolutePath = Regex("(?<![A-Za-z0-9._\\-])/[A-Za-z0-9._\\-/]+")
 
-/** [text] 안의 절대 경로 가운데 [allowedRoots] 어느 것으로도 시작하지 않는 것 */
-fun pathsOutside(text: String, allowedRoots: List<String>): List<String> =
-    absolutePath.findAll(text).map { it.value }.filter { found -> allowedRoots.none { root -> found.startsWith(root) } }.toList()
+fun absolutePathsIn(text: String): List<String> = absolutePath.findAll(text).map { it.value }.toList()
+
+/** 백업 실패의 사건 종류 */
+const val BACKUP_FAILED = "backup_failed"
+
+/** 앱 안의 백업 실패 사건(최근 것부터) */
+fun backupFailures(instance: AlertInstance) = instance.incidentsOf(BACKUP_FAILED)
+
+/** 사건 하나의 제목 + 본문 */
+fun textOf(incident: tools.jackson.databind.JsonNode): String = incident.path("title").asString() + "\n" + incident.path("detail").asString()
+
+/** 사본에서 적용된 판의 수 */
+fun appliedRevisionsOf(database: RawDatabase): Int =
+    database.jdbc.queryForObject("SELECT COUNT(*) FROM settings_revision WHERE applied_at IS NOT NULL", Int::class.java)!!
