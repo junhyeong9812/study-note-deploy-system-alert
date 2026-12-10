@@ -103,7 +103,8 @@ class RevisionRoutesTest {
         assertEquals(2, stale.json().path("error").path("latest_revision").asInt(), stale.text)
 
         // 1번 판(beta 가 MONITOR_BETA_URL 을 쓴다)을 그 설정이 없는 자리에서 되돌리면 검사에 걸린다
-        val green = lab.start(without = setOf("MONITOR_BETA_URL"))
+        // 이 자리에서 적용된 판은 1번뿐이라 풀 수 없다(BETA 없음) → 감시 파일로 뜬다 — 그 파일은 BETA 없이 풀리는 것이어야 한다
+        val green = lab.start(RevisionLab.yaml("{ name: alpha, url: \"\${MONITOR_ALPHA_URL}/health\" }"), without = setOf("MONITOR_BETA_URL"))
         val unresolvable = green.post("/settings/revisions/1/restore", restoreBody(2))
         assertEquals(422, unresolvable.status, unresolvable.text)
         val places = nodes(unresolvable.json().path("error").path("errors")).map { it.path("index").asInt() to it.path("field").asString() }

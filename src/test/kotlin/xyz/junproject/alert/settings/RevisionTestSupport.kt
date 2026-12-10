@@ -227,6 +227,7 @@ class AlertInstance private constructor(val context: ConfigurableApplicationCont
 
     companion object {
         private val mapper = ObjectMapper()
+        private val startupLock = java.util.concurrent.locks.ReentrantLock()
 
         fun revisionBody(base: Any?, monitors: List<Map<String, Any?>>, requestedBy: Any? = "jun"): String =
             mapper.writeValueAsString(mapOf("requested_by" to requestedBy, "base_revision" to base, "monitors" to monitors))
@@ -256,7 +257,12 @@ class AlertInstance private constructor(val context: ConfigurableApplicationCont
             properties.putAll(setup.extra)
             val arguments = properties.map { (key, value) -> "--$key=$value" }.toTypedArray()
             val receiverUrl = setup.receiver.url
-            val context = SpringApplicationBuilder(AlertApplication::class.java)
+            // 스프링의 로깅 초기화는 한 JVM 안에서 동시에 돌면 깨진다(실측: LoggingSystemProperties 의 ConcurrentModificationException).
+            // 그 단계만 한 번에 하나씩 지나게 하고, 문맥이 초기화된 뒤(빈을 만드는 단계 — 씨앗 넣기 포함)부터는 두 자리가 함께 돈다.
+            startupLock.lock()
+            val releaseStartup = { if (startupLock.isHeldByCurrentThread) startupLock.unlock() }
+            val context = try { SpringApplicationBuilder(AlertApplication::class.java)
+                .listeners(org.springframework.context.ApplicationListener<org.springframework.boot.context.event.ApplicationContextInitializedEvent> { releaseStartup() })
                 .initializers(ApplicationContextInitializer<ConfigurableApplicationContext> { context ->
                     context.beanFactory.registerSingleton("revisionTestExclude", ExcludeOtherTestComponents())
                     (context as GenericApplicationContext).registerBean(
@@ -266,6 +272,7 @@ class AlertInstance private constructor(val context: ConfigurableApplicationCont
                     )
                 })
                 .run(*arguments)
+            } finally { releaseStartup() }
             return AlertInstance(context)
         }
     }
