@@ -67,7 +67,12 @@ class RevisionStoreTest {
             val ready = CountDownLatch(1)
             val starts = (1..2).map { executor.submit(Callable { ready.await(); lab.start() }) }
             ready.countDown()
-            starts.forEach { it.get(120, TimeUnit.SECONDS) }
+            val instances = starts.map { it.get(120, TimeUnit.SECONDS) }
+            for (instance in instances) {                                   // 진 자리도 비상(store_unavailable)으로 뜨지 않고 1번 판으로 돈다
+                val settings = instance.settings()
+                assertEquals(1, settings.path("revision").asInt(), "$settings")
+                assertFalse(settings.path("emergency").asBoolean(true), "$settings")
+            }
         } finally { executor.shutdownNow() }
         lab.start()                                                   // 셋째 자리(재시작)도 더하지 않는다
         val rows = lab.db().revisions()

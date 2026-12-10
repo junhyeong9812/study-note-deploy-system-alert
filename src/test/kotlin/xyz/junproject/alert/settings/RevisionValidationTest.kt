@@ -94,6 +94,18 @@ class RevisionValidationTest {
         assertAccepted(alert.postRevision(latest, fortyOne.take(40)), "40줄")
     }
 
+    @Test
+    fun `줄 수가 한도를 넘으면 줄마다 검사하지 않고 목록의 수에 대한 오류 하나만 낸다`() {
+        val (latest, revision) = now()
+        val huge = (1..5000).map { monitor("Bad Name $it", "HOME", "/a?b", "fast") }   // 줄마다 넷씩 틀렸다
+        val reply = alert.postRevision(latest, huge)
+        assertEquals(422, reply.status, reply.text.take(300))
+        val found = problems(reply)
+        assertEquals(1, found.size, "오류가 하나가 아니다: ${found.size}개 ${found.take(3)}")
+        assertEquals(null to "monitors", found.single().index to found.single().field)
+        assertNothingSaved(latest, revision, "5000줄")
+    }
+
     // ---------------------------------------------------------------- 주소 설정 이름
 
     @Test
