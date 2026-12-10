@@ -77,6 +77,7 @@ class NotificationKindsNeutralizedTest {
             assertEquals(emptyList<String>(), SlackLook.controlLeftovers(text), "$label/slack: 제어 문자가 남았다: $text")
         }
         val slackVisible = SlackLook.visibleBlockText(slackPayload)
+        SlackLook.assertMrkdwnVerbatim(slackPayload, "$label/slack")
         assertEquals("${markerOf(notification)} ${notification.asText()}", SlackLook.unescape(slackPayload.path("text").asString()),
             "$label/slack: 대체 text 가 (무력화를 풀면) 지금의 글 전체가 아니다")
         // 메일

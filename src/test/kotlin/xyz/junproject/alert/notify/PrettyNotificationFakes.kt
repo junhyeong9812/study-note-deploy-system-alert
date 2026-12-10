@@ -344,6 +344,19 @@ object SlackLook {
         return found
     }
 
+    /**
+     * 블록의 모든 mrkdwn 글 객체(section 의 text · fields 의 칸 · context 의 요소)가 `verbatim: true` 다 —
+     * 공식 문서(https://docs.slack.dev/messaging/formatting-message-text): 기본(verbatim false)에서는 맨 글자 `@here` · `@channel` ·
+     * `@everyone` · `#채널` 이 실제 멘션 · 링크로 풀린다. `& < >` 무력화만으로는 막히지 않는다.
+     */
+    fun assertMrkdwnVerbatim(payload: JsonNode, label: String) {
+        val mrkdwn = textObjects(payload).filter { it.path("type").asString() == "mrkdwn" }
+        for (textObject in mrkdwn) {
+            val verbatim = textObject.path("verbatim")
+            assertTrue(verbatim.isBoolean && verbatim.asBoolean(), "$label: mrkdwn 글 객체에 verbatim: true 가 없다(맨 글자 멘션이 풀린다): $textObject")
+        }
+    }
+
     fun mrkdwnTexts(payload: JsonNode): List<String> =
         textObjects(payload).filter { it.path("type").asString() == "mrkdwn" }.map { it.path("text").asString() }
 
@@ -387,7 +400,7 @@ object SlackLook {
 /** 알림을 만드는 실제 일곱 곳의 제목 · 본문의 꼴(main 의 문자열 틀 그대로) — 바깥에서 온 글 자리에 [hostile] 을 넣는다 */
 object NotificationKinds {
     /** 다른 서버 · 감시 대상이 보낸 글에 실릴 수 있는 것 */
-    const val HOSTILE = "status 503 <script>alert(1)</script> <img src=x onerror=alert(1)> \"q\" & </td> " +
+    const val HOSTILE = "status 503 @channel <script>alert(1)</script> <img src=x onerror=alert(1)> \"q\" & </td> " +
         "<a href=\"javascript:alert(1)\">y</a> [x](http://evil.example/a) @everyone @here <@123> <!channel>"
 
     /** 보이는 글에 그대로(무력화된 글자로) 남아야 할 조각 */

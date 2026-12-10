@@ -115,6 +115,18 @@ class DiscordEmbedTest {
     }
 
     @Test
+    fun `긴 문단과 많은 칸이 함께 있어도 임베드 글의 합계는 6000자 안이고 잘렸다는 표시가 있다`() {
+        // 문단 4000자 + 값 300자 칸 25줄 — 문단만 · 칸만 있는 본문에서는 드러나지 않는 '합계에서 문단 몫을 뺐는가'를 본다
+        val body = "가".repeat(4000) + "\n" + (1..25).joinToString("\n") { "이름$it: " + "값".repeat(300) }
+        val payload = sendAndRead(Notification("하루 요약 — 장애 3개", body, Notification.Severity.WARNING))
+        DiscordLook.assertWithinLimits(payload, "discord 문단 + 칸")
+        val total = DiscordLook.embeds(payload).sumOf { embed -> DiscordLook.countedStrings(embed).sumOf { it.length } }
+        assertTrue(total <= 6000, "합계 $total 자")
+        assertTrue(DiscordLook.embedText(payload).contains("가".repeat(100)), "문단이 남지 않았다")
+        assertTruncationShown(payload, "문단 + 칸")
+    }
+
+    @Test
     fun `이름 콜론 값 줄 100개는 한도 안으로 잘리고 잘렸다는 표시가 있다`() {
         // 한 줄 80자 남짓 × 100 = 8000자 — 어떻게 담아도(설명이든 칸이든) 합계 6000자를 넘는다
         val body = (1..100).joinToString("\n") { "대상$it: 장애 ${it}분째 — status 503 connection refused by upstream gateway at edge proxy" }

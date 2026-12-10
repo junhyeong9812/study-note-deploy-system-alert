@@ -142,6 +142,22 @@ class MailHtmlLayoutTest {
         }
     }
 
+    @Test
+    fun `큰따옴표와 작은따옴표는 보이는 글 자리에서도 엔티티로만 있고 속성으로 새지 않는다`() {
+        val html = sendAndRead(Notification("제목\"큰따옴표 제목'작은따옴표", "문단\"큰따옴표 문단'작은따옴표\n이름\"칸: 값'칸\"끝", Notification.Severity.WARNING)).html
+        val doubleQuote = Regex("&quot;|&#34;|&#x22;", RegexOption.IGNORE_CASE)
+        val singleQuote = Regex("&#39;|&#x27;|&apos;", RegexOption.IGNORE_CASE)
+        for ((raw, double, single) in listOf(Triple("제목\"큰따옴표 제목'작은따옴표", "제목", "제목"), Triple("문단\"큰따옴표 문단'작은따옴표", "문단", "문단"))) {
+            assertFalse(html.contains(raw), "따옴표가 날 글자로 들어갔다: $raw")
+            assertTrue(Regex("${double}(${doubleQuote.pattern})큰따옴표").containsMatchIn(html), "'$double' 뒤의 큰따옴표가 &quot; 꼴이 아니다")
+            assertTrue(Regex("${single}(${singleQuote.pattern})작은따옴표").containsMatchIn(html), "'$single' 뒤의 작은따옴표가 &#39; 꼴이 아니다")
+        }
+        assertFalse(html.contains("이름\"칸") || html.contains("값'칸\"끝"), "표 칸의 따옴표가 날 글자로 들어갔다")
+        assertEquals(emptyList<String>(), HtmlLook.tags(html).filter { it.contains("따옴표") || it.contains("칸") && it.contains("값") }, "알림의 글이 태그(속성)에 들어갔다")
+        val visible = HtmlLook.visibleText(html)
+        for (piece in listOf("제목\"큰따옴표 제목'작은따옴표", "문단\"큰따옴표 문단'작은따옴표", "이름\"칸", "값'칸\"끝")) assertTrue(visible.contains(piece), "'$piece' 가 글자로 남지 않았다")
+    }
+
     // ---- 깨지지 않고 나간다 ----
 
     @Test

@@ -69,6 +69,19 @@ class SlackBlocksTest {
         }
     }
 
+    @Test
+    fun `블록의 모든 mrkdwn 글 객체는 verbatim true 다 - 맨 글자 here channel everyone 이 멘션으로 풀리지 않게`() {
+        val payload = sendAndRead(Notification("[ci] @channel 배포 실패", "문단 @here @channel @everyone #general\n대상: llm @here\n원인: @channel 점검 @everyone", Notification.Severity.CRITICAL))
+        SlackLook.assertWithinLimits(payload, "slack")
+        val mrkdwn = SlackLook.textObjects(payload).filter { it.path("type").asString() == "mrkdwn" }
+        val holding = mrkdwn.filter { node -> listOf("@here", "@channel", "@everyone").any { node.path("text").asString().contains(it) } }
+        assertTrue(holding.isNotEmpty(), "준비: 맨 글자 멘션이 든 mrkdwn 객체가 없다 — 이 검사가 아무것도 보지 않는다: $payload")
+        SlackLook.assertMrkdwnVerbatim(payload, "slack 맨 글자 멘션")
+        assertFalse(payload.has("link_names"), "link_names 가 멘션을 켠다")
+        val visible = SlackLook.visibleBlockText(payload)
+        for (piece in listOf("@here", "@channel", "@everyone", "#general")) assertTrue(visible.contains(piece), "'$piece' 가 글자로 남지 않았다: $visible")
+    }
+
     // ---- 한도: 넘치면 자르고 잘렸음을 드러낸다 ----
 
     private fun assertTruncationShown(payload: JsonNode, what: String) {
