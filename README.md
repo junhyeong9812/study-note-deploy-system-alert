@@ -27,6 +27,7 @@
 - 판이 하나도 없으면 처음 뜰 때 `src/main/resources/monitors.yml` 의 목록이 1번 판(씨앗)이 된다 — 파일의 모든 줄이 `${MONITOR_*_URL}` + 경로의 꼴일 때만(아니면 파일로 돌고 `GET /settings` 에 `emergency_reason = seed_unconvertible`).
 - **판이 있으면 `monitors.yml` 을 고쳐도 감시는 바뀌지 않는다** — 파일은 씨앗과 비상용이다. 저장소(`alert.db`)를 쓸 수 없거나 이 서버에서 풀리는 판이 없을 때만 파일로 돌고, 그 사실을 `GET /settings` 의 `emergency` · `emergency_reason` 에 드러낸다(`/health` 는 그대로). 판이 없을 때 파일의 형식이 틀리거나 가리킨 환경변수가 없으면 뜨지 않는다.
 - **판을 쓰기 전의 이미지로 되돌리면 감시 대상이 `monitors.yml` 의 목록으로 돌아간다**(옛 이미지는 판을 모른다) — 화면에서 더한 대상은 감시에서 빠지고 뺀 대상은 돌아온다. 되돌린 뒤 `GET /monitors` 로 목록을 확인한다.
+- 앞 이미지로 되돌렸다가 다시 올리면, 그 사이 남은 판 대상의 DOWN 기록을 이어받아 가짜 복구(또는 "아직 응답 없음") 알림이 나갈 수 있다 — 다시 올린 뒤에도 `GET /monitors` 로 목록과 상태를 확인한다.
 - 이름에 묶인 동작은 그대로다: `claude-runner` · `practice-runner` 는 `X-Caller-Service` 를 싣지 않는다(다른 이름으로 더한 바깥 대상에는 실린다).
 
 `claude-runner`(Claude 실행 자리의 `/health`)는 죽음 · 토큰 없음 · 장부 못 씀과, 실제 호출이 3번 이어서 실패한 상태(`claude_failing` — 토큰의 만료가 이렇게 드러난다)를 200 이 아닌 답으로 낸다.

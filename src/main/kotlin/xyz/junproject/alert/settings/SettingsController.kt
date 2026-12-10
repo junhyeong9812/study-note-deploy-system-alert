@@ -122,7 +122,8 @@ class SettingsController(
         return ResponseEntity.ok(mapOf("success" to true, "data" to mapOf("revisions" to recent.map { entry ->
             mapOf("id" to entry.row.id, "created_at" to entry.row.createdAt, "created_by" to entry.row.createdBy,
                 "monitor_count" to entry.monitorCount, "applied" to (entry.row.appliedAt != null),
-                "summary" to mapOf("added" to entry.difference.added, "removed" to entry.difference.removed, "changed" to entry.difference.changed))
+                "readable" to (entry.monitorCount != null),   // 판의 글이 깨져 있으면 대상 수 · 차이가 null(알 수 없음)
+                "summary" to entry.difference?.let { mapOf("added" to it.added, "removed" to it.removed, "changed" to it.changed) })
         })))
     }
 
@@ -134,7 +135,7 @@ class SettingsController(
         return when (val found = revisions.find(number)) {
             is RevisionOutcome.Found -> ResponseEntity.ok(mapOf("success" to true, "data" to mapOf(
                 "id" to found.row.id, "created_at" to found.row.createdAt, "created_by" to found.row.createdBy,
-                "applied" to (found.row.appliedAt != null), "monitors" to found.lines.map { line ->
+                "applied" to (found.row.appliedAt != null), "readable" to (found.lines != null), "monitors" to found.lines?.map { line ->
                     mapOf("name" to line.name, "address_variable" to line.addressVariable, "path" to line.path, "expect" to line.expect,
                         "address" to line.maskedAddress)
                 })))

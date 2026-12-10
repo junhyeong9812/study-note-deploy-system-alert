@@ -28,7 +28,7 @@ data class FieldError(val index: Int?, val field: String, val code: String)
 
 /** 판 경로의 결과(한 판 읽기 · 새 판 · 되돌리기) */
 sealed interface RevisionOutcome {
-    data class Found(val row: RevisionRow, val lines: List<MonitorLine>) : RevisionOutcome
+    data class Found(val row: RevisionRow, val lines: List<MonitorLine>?) : RevisionOutcome   // 글이 깨진 판이면 lines = null
     data class Created(val revision: Int) : RevisionOutcome
     data class Stale(val latest: Int) : RevisionOutcome
     data class Rejected(val errors: List<FieldError>) : RevisionOutcome
@@ -52,7 +52,9 @@ class MonitorRevisions(
     private val clock: () -> Instant = Instant::now,
 ) : MonitorSetSource {
     private val log = LoggerFactory.getLogger("alert")
+    // 로그는 상태가 바뀔 때만 — 실패가 시작될 때 한 번 · 풀릴 때 한 번(바퀴 스레드만 쓴다)
     @Volatile private var readFailing = false
+    @Volatile private var applyFailing = false
 
     /** 판을 쓸 수 있는 저장소 — 없거나 판 표를 만들지 못했으면 null */
     private val revisionStore: IncidentStore? get() = store?.takeIf { it.revisionsReady }
@@ -79,13 +81,30 @@ class MonitorRevisions(
             log.error("alert:alert:revisions not readable at start — monitors run from the file: {}", error.message)
             return fileSet(STORE_UNAVAILABLE)
         }
-        applied.forEachIndexed { index, row ->
-            val set = resolve(row) ?: return@forEachIndexed
-            if (index > 0) log.error("alert:alert:revision {} cannot be resolved here — running revision {}", applied.first().id, row.id)
-            return set.copy(emergencyReason = if (index == 0) null else REVISION_UNRESOLVABLE)
+        if (applied.isEmpty()) {
+            // 판은 있는데 적용된 판이 없다 — 씨앗이 들어가지 못한 채 화면이 판을 썼다. 풀 수 없는 판이 있는 것이 아니다(첫 바퀴가 적용한다)
+            val reason = if (runCatching { seedLines() }.getOrNull() == null) SEED_UNCONVERTIBLE else STORE_UNAVAILABLE
+            log.warn("alert:alert:no revision applied yet — monitors run from the file until the next round applies one")
+            return fileSet(reason)
+        }
+        resolvableApplied(applied)?.let { set ->
+            if (set.revision != applied.first().id) log.error("alert:alert:revision {} cannot be resolved here — running revision {}", applied.first().id, set.revision)
+            return set
         }
         log.error("alert:alert:no revision can be resolved here — monitors run from the file")
         return fileSet(REVISION_UNRESOLVABLE)
+    }
+
+    /**
+     * 적용된 판(번호 내림차순) 가운데 이 자리에서 풀리는 가장 큰 것 — 뜰 때와, 바퀴가 최신 판을 풀 수 없을 때 같은 고르기를 쓴다.
+     * 가장 큰 적용된 판이 아니면 까닭은 `revision_unresolvable`. 하나도 풀리지 않으면 null. 표식 · 알림 · 닫기는 하지 않는다.
+     */
+    private fun resolvableApplied(applied: List<RevisionRow>): MonitorSet? {
+        applied.forEachIndexed { index, row ->
+            val set = resolve(row) ?: return@forEachIndexed
+            return set.copy(emergencyReason = if (index == 0) null else REVISION_UNRESOLVABLE)
+        }
+        return null
     }
 
     /** 감시 파일로 도는 판(비상) — 형식이 틀리거나 가리킨 설정이 없으면 예외 */
@@ -122,7 +141,8 @@ class MonitorRevisions(
 
     /**
      * 바퀴의 시작 — 저장된 최신 판이 도는 판보다 크면 적용한다(감시를 맡은 자리만 부른다).
-     * 읽기가 실패하면 도는 판 그대로(로그는 상태가 바뀔 때만). 풀 수 없는 판이면 갈아 끼우지 않고 `revision_unresolvable`.
+     * 읽기가 실패하면 도는 판 그대로(로그는 상태가 바뀔 때만). 풀 수 없는 판이면 그 판으로 갈아 끼우지 않고 `revision_unresolvable` —
+     * 도는 판이 적용된 판 가운데 이 자리에서 풀리는 가장 큰 것이 아니면 그것으로 갈아 끼운다(오래 대기했던 자리가 낡은 판으로 돌지 않게).
      */
     override fun next(current: MonitorSet): MonitorSet {
         val history = revisionStore ?: return current
@@ -135,26 +155,45 @@ class MonitorRevisions(
                 } else found
             }
         } catch (error: Exception) {
-            if (!readFailing) log.warn("alert:alert:revisions not readable — keep watching revision {}: {}", current.revision, error.message)
-            readFailing = true
-            return current
+            return readFailed(current, error)
         }
-        if (readFailing) log.info("alert:alert:revisions readable again")
-        readFailing = false
-        val next = if (latest > (current.revision ?: 0)) applied(history, latest, current) else current
-        if (next.revision != null) {
+        val next = if (latest > (current.revision ?: 0)) applied(history, latest, current) ?: return current else {
+            if (readFailing) log.info("alert:alert:revisions readable again")
+            readFailing = false
+            current
+        }
+        // 도는 판이 적용된 최신 판일 때만 지운다 — 앞 판 · 파일로 도는 동안 지우면 다른 자리가 더한 대상의 DOWN 줄이 사라진다
+        if (next.revision == latest && next.emergencyReason == null) {
             runCatching { history.deleteStatesExcept(next.definitions.map { it.name }) }
                 .onFailure { log.warn("alert:alert:stale monitor states not cleared: {}", it.message) }
         }
         return next
     }
 
-    /** 판 [latest] 를 풀어 적용한다 — 풀 수 없거나 적용이 실패하면 [current] 그대로(까닭만 바꾼다) */
-    private fun applied(history: IncidentStore, latest: Int, current: MonitorSet): MonitorSet {
-        val row = runCatching { history.revisionRow(latest) }.getOrNull() ?: return current
-        val set = resolve(row) ?: run {
-            if (current.emergencyReason != REVISION_UNRESOLVABLE) log.error("alert:alert:revision {} cannot be resolved here — keep watching {}", latest, current.revision)
-            return current.copy(emergencyReason = REVISION_UNRESOLVABLE)
+    private fun readFailed(current: MonitorSet, error: Exception): MonitorSet {
+        if (!readFailing) log.warn("alert:alert:revisions not readable — keep watching revision {}: {}", current.revision, error.message)
+        readFailing = true
+        return current
+    }
+
+    /**
+     * 판 [latest] 를 풀어 적용한다. 풀 수 없으면 적용된 판 가운데 풀리는 가장 큰 것으로(뜰 때와 같은 고르기 — 지금 도는 판과 다를 때만 갈아 끼운다).
+     * 판을 읽지 못하면 null(도는 판 그대로) · 적용이 실패하면 [current] 그대로.
+     */
+    private fun applied(history: IncidentStore, latest: Int, current: MonitorSet): MonitorSet? {
+        val row = try { history.revisionRow(latest) } catch (error: Exception) { return readFailed(current, error) } ?: return null
+        val resolved = resolve(row)
+        val appliedRows = if (resolved == null) {
+            try { history.appliedRevisions() } catch (error: Exception) { return readFailed(current, error) }
+        } else emptyList()
+        if (readFailing) log.info("alert:alert:revisions readable again")
+        readFailing = false
+        val set = resolved ?: run {
+            val fallback = resolvableApplied(appliedRows)?.takeIf { it.revision != current.revision }
+            if (current.emergencyReason != REVISION_UNRESOLVABLE) {
+                log.error("alert:alert:revision {} cannot be resolved here — watching revision {}", latest, fallback?.revision ?: current.revision)
+            }
+            return (fallback ?: current).copy(emergencyReason = REVISION_UNRESOLVABLE)
         }
         val now = clock()
         var notification: Notification? = null
@@ -164,9 +203,12 @@ class MonitorRevisions(
                     .let { Incident(now, SETTINGS_CHANGE, latest.toString(), it.title, it.body, null, severity = it.severity.name) }
             }
         } catch (error: Exception) {
-            log.warn("alert:alert:revision {} not applied yet: {}", latest, error.message)
+            if (!applyFailing) log.warn("alert:alert:revision {} not applied yet: {}", latest, error.message)
+            applyFailing = true
             return current
         }
+        if (applyFailing) log.info("alert:alert:revision {} applied after earlier failures", latest)
+        applyFailing = false
         log.info("alert:alert:watching revision {} — {} monitors", latest, set.definitions.size)
         val sent = notification
         if (incidentId != null && sent != null) notifier.submit(sent) { channel ->
@@ -179,11 +221,17 @@ class MonitorRevisions(
     /** 설정 변경 알림 — 누가 · 더한 · 뺀 · 고친 이름(앞서 적용된 판과 견준다) · 닫힌 장애 · 건너뛴 판 */
     private fun changeNotification(revision: Int, applied: AppliedRevision, now: Instant): Notification {
         val target = applied.newlyApplied.last()
-        val difference = difference(applied.previous?.let { linesOf(it) }.orEmpty(), linesOf(target))
+        val before = applied.previous?.let { linesOf(it) }
+        val previousUnreadable = applied.previous != null && before == null
+        // 앞 판의 글이 깨져 있으면 차이를 알 수 없다 — 그래도 적용은 한다(닫힌 장애는 지우는 줄에서 그대로 나온다)
+        val difference = linesOf(target)?.let { after -> if (previousUnreadable) null else difference(before.orEmpty(), after) }
         val lines = mutableListOf("누가: ${target.createdBy}")
-        if (difference.added.isNotEmpty()) lines += "더함: ${difference.added.joinToString(", ")}"
-        if (difference.removed.isNotEmpty()) lines += "뺌: ${difference.removed.joinToString(", ")}"
-        if (difference.changed.isNotEmpty()) lines += "고침: ${difference.changed.joinToString(", ")}"
+        if (difference == null) lines += "차이: 알 수 없음(앞 판의 글을 읽지 못함)"
+        else {
+            if (difference.added.isNotEmpty()) lines += "더함: ${difference.added.joinToString(", ")}"
+            if (difference.removed.isNotEmpty()) lines += "뺌: ${difference.removed.joinToString(", ")}"
+            if (difference.changed.isNotEmpty()) lines += "고침: ${difference.changed.joinToString(", ")}"
+        }
         applied.closed.forEach { closed ->
             val downFor = closed.downSince?.let { readable(Duration.between(it, now)) } ?: "?"
             lines += "감시에서 뺌(진행 중이던 장애): ${closed.name} — 끊긴 시간 $downFor"
@@ -204,17 +252,20 @@ class MonitorRevisions(
         val rows = runCatching { history.recentRevisions(limit + 1) }.getOrElse { return null }
         val lines = rows.map { linesOf(it) }
         return rows.take(limit).mapIndexed { index, row ->
-            RevisionEntry(row, lines[index].size, difference(lines.getOrNull(index + 1).orEmpty(), lines[index]))
+            val after = lines[index]
+            val before = if (index + 1 < rows.size) lines[index + 1] else emptyList()
+            RevisionEntry(row, after?.size, if (after == null || before == null) null else difference(before, after))
         }
     }
 
-    data class RevisionEntry(val row: RevisionRow, val monitorCount: Int, val difference: Difference)
+    /** 목록의 한 줄 — 판의 글이 깨져 있으면 대상 수 · 차이가 null(알 수 없음) */
+    data class RevisionEntry(val row: RevisionRow, val monitorCount: Int?, val difference: Difference?)
 
     /** 판 하나 — [RevisionOutcome.Found] · [RevisionOutcome.NotFound] · [RevisionOutcome.Unavailable] */
     fun find(id: Int): RevisionOutcome {
         val history = revisionStore ?: return RevisionOutcome.Unavailable
         val row = runCatching { history.revisionRow(id) }.getOrElse { return RevisionOutcome.Unavailable } ?: return RevisionOutcome.NotFound
-        return RevisionOutcome.Found(row, linesOf(row))
+        return RevisionOutcome.Found(row, linesOf(row))   // 글이 깨진 판은 목록이 null(알 수 없음)
     }
 
     /** 새 판 — 차례: 저장소 → 낡은 base(409) → 검사(422) → 같은 목록(422) → 넣기(409 · 503) */
@@ -227,7 +278,8 @@ class MonitorRevisions(
         // 단순화: 같은 목록인지는 줄의 모음으로 견준다(차례 무시) — 차례만 바꾼 판은 no_change 로 거절된다(차이가 없어 빈 알림이 된다). 화면에서 차례를 바꿔야 하면 견주기를 고친다.
         if (latest > 0) {
             val current = runCatching { history.revisionRow(latest) }.getOrElse { return RevisionOutcome.Unavailable }
-            if (current != null && linesOf(current).toSet() == monitors.toSet()) return RevisionOutcome.NoChange
+            // 저장된 최신 판의 글이 깨져 있으면 "같지 않음" — 고친 판을 새로 써서 벗어날 수 있게
+            if (current != null && linesOf(current)?.toSet() == monitors.toSet()) return RevisionOutcome.NoChange
         }
         val createdBy = TestSend.neutralized(requestedBy.trim())
         val created = try {
@@ -245,15 +297,22 @@ class MonitorRevisions(
     fun restore(id: Int, requestedBy: String, base: Long): RevisionOutcome {
         val history = revisionStore ?: return RevisionOutcome.Unavailable
         val row = runCatching { history.revisionRow(id) }.getOrElse { return RevisionOutcome.Unavailable } ?: return RevisionOutcome.NotFound
-        return create(requestedBy, base, linesOf(row))
+        val lines = linesOf(row) ?: run {
+            // 글이 깨진 판으로는 되돌릴 수 없다 — 409 가 검사보다 먼저인 차례는 그대로
+            val latest = runCatching { history.latestRevisionId() }.getOrElse { return RevisionOutcome.Unavailable }
+            return if (base != latest.toLong()) RevisionOutcome.Stale(latest)
+            else RevisionOutcome.Rejected(listOf(FieldError(null, "monitors", "unreadable_revision")))
+        }
+        return create(requestedBy, base, lines)
     }
 
     // ------------------------------------------------------------------ 검사 · 풀기
 
     /** 목록의 검사 — 틀린 것 전부(맞으면 빈 목록) */
     fun validate(monitors: List<MonitorLine>): List<FieldError> {
+        // 줄 수가 한도 밖이면 줄마다 검사하지 않고 그 오류 하나만(응답이 본문 크기에 비례해 커지지 않게)
+        if (monitors.isEmpty() || monitors.size > MAX_MONITORS) return listOf(FieldError(null, "monitors", "invalid_count"))
         val errors = mutableListOf<FieldError>()
-        if (monitors.isEmpty() || monitors.size > MAX_MONITORS) errors += FieldError(null, "monitors", "invalid_count")
         val seen = HashSet<String>()
         monitors.forEachIndexed { index, line ->
             if (!NAME.matches(line.name)) errors += FieldError(index, "name", "invalid_name")
@@ -285,7 +344,7 @@ class MonitorRevisions(
 
     /** 판을 이 자리의 설정으로 푼다 — 한 줄이라도 검사에 걸리면(주소 설정이 사라짐 등) null */
     private fun resolve(row: RevisionRow): MonitorSet? {
-        val lines = runCatching { linesOf(row) }.getOrNull() ?: return null
+        val lines = linesOf(row) ?: return null
         if (validate(lines).isNotEmpty()) return null
         return MonitorSet(lines.map { definitionOf(it.addressVariable, it.path, it.expect, it.name) }, row.id,
             lines.associate { it.name to it.maskedAddress })
@@ -293,7 +352,11 @@ class MonitorRevisions(
 
     // ------------------------------------------------------------------ 글
 
-    fun linesOf(row: RevisionRow): List<MonitorLine> = nodesOf(objectMapper.readTree(row.monitors)).map(::lineOf)
+    /** 저장된 판의 목록 — 글이 깨져 있으면(JSON 배열이 아님 · 줄이 객체가 아님) null: 풀 수 없는 판 */
+    fun linesOf(row: RevisionRow): List<MonitorLine>? {
+        val array = runCatching { objectMapper.readTree(row.monitors) }.getOrNull()?.takeIf { it.isArray } ?: return null
+        return nodesOf(array).takeIf { lines -> lines.all { it.isObject } }?.map(::lineOf)
+    }
 
     private fun serialize(lines: List<MonitorLine>): String = objectMapper.writeValueAsString(lines.map {
         linkedMapOf("name" to it.name, "address_variable" to it.addressVariable, "path" to it.path, "expect" to it.expect)
