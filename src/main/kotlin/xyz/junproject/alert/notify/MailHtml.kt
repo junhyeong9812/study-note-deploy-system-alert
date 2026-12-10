@@ -75,17 +75,28 @@ private sealed interface MailLine {
 private val COUNT_LINE = Regex("^대상 (\\d+)개: 정상 (\\d+), 장애 (\\d+), 확인 전 (\\d+)$")
 private val DOWN_LINE = Regex("^지난 24시간: DOWN (\\d+)회(?:, .*)?$")
 private val STATE_VALUE = Regex("^(정상|장애|확인 전)(?: ((?:\\d+시간 \\d+분|\\d+분 \\d+초|\\d+초|\\?)째))?(?: [—·] (.+))?$")
-private val DOWN_GROUP_TITLE = Regex("^응답 없음: 대상 \\d+개$")
+private val DOWN_GROUP_TITLE = Regex("^응답 없음: 대상 (\\d+)개$")
 private val RECOVERED_TITLE = Regex("^복구: (.+)$")
 private val RECOVERED_BODY = Regex("^끊긴 시간 (.+)$")
 private val SOURCE_TITLE = Regex("^\\[([^\\]]+)\\] (.+)$")
 
+/**
+ * 다른 서버가 보낸 사건인가 — 제목이 `[출처] …` 로 시작한다(EventIntake 가 붙인다). 감시의 꾸밈(숫자 카드 · 대상 줄의 점과 칩 ·
+ * 굵은 지속 시간 · 복구 카드)은 알림 서버가 스스로 만든 알림에만 그린다 — 바깥 서버가 감시 요약처럼 보이는 메일을 만들지 못하게.
+ * 판정은 이 한 곳에서 한다(Notification 에 알림의 종류를 담는 칸이 없어 제목의 꼴로 가른다).
+ */
+private fun fromAnotherServer(notification: Notification) = SOURCE_TITLE.matches(notification.title)
+
 /** "이름: 값" 의 이름으로 보는 길이의 상한 — 이보다 긴 앞부분은 문장 속의 콜론으로 보고 문장으로 둔다 */
 private const val PAIR_NAME_LIMIT = 40
 
-private fun readLine(line: String, downGroup: Boolean): MailLine {
-    COUNT_LINE.matchEntire(line)?.let { return MailLine.TargetCount("대상 ${it.groupValues[1]}개") }
-    if (line.startsWith("- ")) {
+/**
+ * 줄 하나를 읽는다. [monitored] = 감시가 만든 알림(대상 줄을 읽는다) · [countLabel] = 카드로 쓴 대상 수 줄(이름표로 줄인다) ·
+ * [downGroup] = 줄 수가 제목의 수와 맞는 장애 묶음(사유 줄도 장애 대상으로).
+ */
+private fun readLine(line: String, monitored: Boolean, countLabel: Boolean, downGroup: Boolean): MailLine {
+    if (countLabel) COUNT_LINE.matchEntire(line)?.let { return MailLine.TargetCount("대상 ${it.groupValues[1]}개") }
+    if (monitored && line.startsWith("- ")) {
         val item = line.removePrefix("- ")
         val split = item.indexOf(": ")
         val name = if (split > 0) item.substring(0, split).trim() else ""
@@ -120,10 +131,11 @@ private data class Card(val big: String, val label: String, val color: String)
  */
 private fun cardsOf(notification: Notification, lines: List<String>): List<Card> {
     val cards = mutableListOf<Card>()
+    if (fromAnotherServer(notification)) return cards
     lines.firstNotNullOfOrNull { COUNT_LINE.matchEntire(it) }?.let { count ->
         cards += Card(count.groupValues[2], "정상", TargetState.UP.color)
         cards += Card(count.groupValues[3], "장애", TargetState.DOWN.color)
-        cards += Card(count.groupValues[4], "확인 전", TargetState.UNKNOWN.color)
+        cards += Card(count.groupValues[4], "확인 전", "#344054")      // 0 의 흐린 색(MUTED)과 갈리게 한 단 짙게
     }
     lines.firstNotNullOfOrNull { DOWN_LINE.matchEntire(it) }?.let { cards += Card(it.groupValues[1], "DOWN (24시간)", TEXT) }
     if (cards.isEmpty()) {
@@ -143,7 +155,8 @@ private fun StringBuilder.cardRow(cards: List<Card>) {
     cards.forEachIndexed { index, card ->
         if (index > 0) append("<td width=\"8\" style=\"width:8px;font-size:0;line-height:0;\">&nbsp;</td>")
         append("<td valign=\"top\" width=\"$width%\" bgcolor=\"$SOFT_BG\" style=\"background-color:$SOFT_BG;border:1px solid $LINE;border-radius:10px;padding:12px 10px 10px;\">")
-        append("<div style=\"${FONT}font-size:24px;line-height:30px;font-weight:800;color:${card.color};$WRAP\">${html(card.big)}</div>")
+        val color = if (card.big.toLongOrNull() == 0L) MUTED else card.color      // 0 은 흐린 색 — '장애 0' 이 빨갛게 보이지 않게
+        append("<div style=\"${FONT}font-size:24px;line-height:30px;font-weight:800;color:$color;$WRAP\">${html(card.big)}</div>")
         append("<div style=\"${FONT}font-size:12px;line-height:17px;color:$MUTED;margin-top:4px;$WRAP\">${html(card.label)}</div></td>")
     }
     append("</tr></table>")
@@ -156,7 +169,7 @@ private fun StringBuilder.targets(rows: List<MailLine.Target>) {
         val state = row.state
         append("<tr><td width=\"28\" valign=\"top\" style=\"${top}width:28px;padding:13px 0 13px 14px;color:${state.color};${FONT}font-size:14px;line-height:22px;\">${state.dot}</td>")
         append("<td valign=\"top\" style=\"${top}padding:13px 8px 13px 6px;\">")
-        append("<div style=\"${FONT}font-size:15px;line-height:22px;font-weight:700;color:$TEXT;$WRAP\">${html(row.name)}</div>")
+        append("<div style=\"${FONT}font-size:15px;line-height:22px;font-weight:700;color:$TEXT;$WRAP\">${outside(row.name)}</div>")
         row.duration?.let {
             append("<div style=\"${FONT}font-size:14px;line-height:21px;font-weight:700;color:${state.color};margin-top:2px;$WRAP\">${html(it)}</div>")
         }
@@ -208,8 +221,13 @@ private fun StringBuilder.body(notification: Notification) {
         // 복구 카드는 본문 한 줄(끊긴 시간)을 그대로 담았다 — 그 줄을 다시 그리지 않는다
         if (cards.any { it.label == "끊긴 시간" }) return
     }
-    val downGroup = DOWN_GROUP_TITLE.matches(notification.title)
-    val read = lines.map { readLine(it, downGroup) }
+    val monitored = !fromAnotherServer(notification)
+    // 장애 묶음은 대상 줄 수가 제목의 N 과 같을 때만 — 사유에 줄바꿈이 들어 없는 대상이 생기지 않게
+    val downGroup = monitored && DOWN_GROUP_TITLE.matchEntire(notification.title)?.groupValues?.get(1)?.toIntOrNull() ==
+        lines.count { it.startsWith("- ") && it.contains(": ") }
+    // 대상 수 줄은 카드로 쓴 첫 줄만 이름표로 — 둘째부터는 원래 글 그대로
+    val countIndex = if (cards.isNotEmpty()) lines.indexOfFirst { COUNT_LINE.matches(it) } else -1
+    val read = lines.mapIndexed { index, line -> readLine(line, monitored, index == countIndex, downGroup) }
     if (read.isNotEmpty() && read.all { it is MailLine.Sentence }) {
         if (cards.isNotEmpty()) gap(20)
         callout(read.filterIsInstance<MailLine.Sentence>(), notification.severity)
@@ -265,8 +283,9 @@ internal fun mailHtml(notification: Notification, sentAt: Instant): String = bui
     append("${look.symbol}&nbsp;${look.word}</td>")
     if (sourced != null) {
         append("<td width=\"6\" style=\"width:6px;font-size:0;\">&nbsp;</td>")
-        append("<td bgcolor=\"#f2f4f7\" style=\"background-color:#f2f4f7;border-radius:999px;padding:5px 10px;${MONO}font-size:12px;line-height:18px;color:#344054;$WRAP\">")
-        append(outside(sourced.groupValues[1])).append("</td>")
+        // 출처는 칩 칸 하나에 홀로 — 칸 자체의 dir="auto" 로 방향을 가둔다(<bdi> 를 겹치지 않는다)
+        append("<td dir=\"auto\" bgcolor=\"#f2f4f7\" style=\"background-color:#f2f4f7;border-radius:999px;padding:5px 10px;${MONO}font-size:12px;line-height:18px;color:#344054;$WRAP\">")
+        append(html(sourced.groupValues[1])).append("</td>")
     }
     append("</tr></table></td>")
     append("<td align=\"right\" valign=\"middle\" style=\"${FONT}font-size:12px;color:$MUTED;white-space:nowrap;\">study-note</td></tr></table></td></tr>")
