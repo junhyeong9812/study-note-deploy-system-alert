@@ -103,6 +103,7 @@ class DiscordChannel(webhookUrl: String, objectMapper: ObjectMapper, timeout: Du
         var room = EMBED_TOTAL - title.length - TRUNCATION_NOTE.length   // 잘렸다는 꼬리의 자리는 늘 남겨 둔다
         var truncated = false                                            // 칸을 다 담지 못했다(제목 · 설명 · 값을 자른 것은 그 끝의 … 가 드러낸다)
         val embed = linkedMapOf<String, Any>("title" to title, "color" to severityColor(notification.severity))
+        // 단순화: 문단은 모두 설명에, "이름: 값" 칸은 그 아래에 모은다 — 문단과 칸이 섞인 본문(하루 요약의 끝 두 줄 등)은 차례가 바뀐다, 차례가 뜻을 갖는 알림이 생기면 그 본문은 칸 없이 설명에 차례대로 둔다
         val paragraphs = lines.filterIsInstance<BodyLine.Text>().joinToString("\n") { it.text }
         if (paragraphs.isNotEmpty()) {
             val description = fit(paragraphs, minOf(4096, room), ::discordEscape)

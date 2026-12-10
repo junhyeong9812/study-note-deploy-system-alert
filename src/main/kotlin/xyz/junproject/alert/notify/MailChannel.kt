@@ -102,7 +102,7 @@ internal fun mailHtml(notification: Notification, sentAt: Instant): String = bui
             for (row in rows) {
                 append("<tr><td style=\"padding:6px 12px 6px 0;width:1%;white-space:nowrap;vertical-align:top;color:#475467;font-size:14px;border-bottom:1px solid #eaecf0;\">")
                 append(html(row.name)).append("</td>")
-                append("<td style=\"padding:6px 0;vertical-align:top;color:#101828;font-size:14px;border-bottom:1px solid #eaecf0;word-break:break-all;\">")
+                append("<td style=\"padding:6px 0;vertical-align:top;color:#101828;font-size:14px;border-bottom:1px solid #eaecf0;word-break:break-word;overflow-wrap:anywhere;\">")
                 append(html(row.value)).append("</td></tr>")
             }
             append("</table>")
