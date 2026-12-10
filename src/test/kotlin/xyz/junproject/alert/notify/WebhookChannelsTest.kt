@@ -40,9 +40,12 @@ class WebhookChannelsTest {
     private fun failure(block: () -> Unit) = assertThrows(Exception::class.java, block).message!!
 
     @Test
-    fun `디스코드는 content 로, 슬랙은 text 로 보내고 2xx 면 성공`() {
+    fun `디스코드는 content 에 표시와 제목 한 줄 · 임베드에 본문, 슬랙은 text 로 보내고 2xx 면 성공`() {
         DiscordChannel(serve(204), mapper).send(alarm)
-        assertEquals("[장애] 응답 없음: llm\nstatus 503", mapper.readTree(bodies.single()).path("content").asString())
+        val discordPayload = mapper.readTree(bodies.single())
+        assertEquals("[장애] 응답 없음: llm", discordPayload.path("content").asString())
+        val embedText = DiscordLook.embedText(discordPayload)
+        assertTrue(embedText.contains("응답 없음: llm") && embedText.contains("status 503"), "임베드에 제목 · 본문이 없다: $discordPayload")
         stop(); bodies.clear()
         SlackChannel(serve(200), mapper).send(alarm)
         assertEquals("[장애] 응답 없음: llm\nstatus 503", mapper.readTree(bodies.single()).path("text").asString())
