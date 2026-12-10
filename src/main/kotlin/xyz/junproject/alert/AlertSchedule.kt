@@ -6,6 +6,7 @@ import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.scheduling.annotation.SchedulingConfigurer
 import org.springframework.scheduling.config.CronTask
 import org.springframework.scheduling.config.ScheduledTaskRegistrar
+import org.springframework.scheduling.support.CronExpression
 import org.springframework.scheduling.support.CronTrigger
 import org.springframework.stereotype.Component
 import xyz.junproject.alert.backup.DatabaseBackup
@@ -63,9 +64,16 @@ class AlertSchedule(
             .onFailure { log.warn("alert:alert:retention failed: {}", it.message) }
     }
 
-    /** 백업의 예약 — 빈 값이면 등록하지 않는다(끔). `@Scheduled` 의 cron 은 빈 값을 받지 않아 여기서 건다. */
+    /**
+     * 백업의 예약 — 빈 값 · `-` 면 등록하지 않는다(끔). 꼴이 틀리면 앱은 뜨고 백업만 예약하지 않는다 — error 한 줄(자리마다)과
+     * 알림 한 건(감시를 맡은 자리만 — 두 자리가 함께 뜨는 배포 때 두 번 가지 않게). 백업 설정의 오타가 감시를 멈추지 않는다.
+     * `@Scheduled` 의 cron 은 빈 값 · 틀린 값에서 앱을 띄우지 않아 여기서 건다.
+     */
     override fun configureTasks(registrar: ScheduledTaskRegistrar) {
-        if (backupCron.isNotBlank()) registrar.addCronTask(CronTask({ backupDatabase() }, CronTrigger(backupCron, ZoneId.of(SUMMARY_ZONE))))
+        val cron = backupCron.trim()
+        if (cron.isEmpty() || cron == ScheduledTaskRegistrar.CRON_DISABLED) return
+        if (!CronExpression.isValidExpression(cron)) return backup.scheduleInvalid(Instant.now(), notify = round.active)
+        registrar.addCronTask(CronTask({ backupDatabase() }, CronTrigger(cron, ZoneId.of(SUMMARY_ZONE))))
     }
 
     /** 예약 입구 — 지금 시각으로 한 번 백업한다 */
