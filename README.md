@@ -72,16 +72,48 @@
 
 ## 백업 (`alert.db`)
 
-- **어디에 · 언제 · 몇 개**: 매일 04:10(KST) 감시를 맡은 자리가 데이터 폴더(`ALERT_DATA_PATH` 의 폴더 — 운영은 `./data`)의 `backup/alert-YYYYMMDD.db`(날짜는 KST)에 사본을 만든다. 가장 새 것 일곱 개만 남기고, 지우는 것은 `backup/` 바로 안의 `alert-YYYYMMDD.db` 꼴 파일뿐이다(다른 이름 · 하위 폴더 · 링크는 그대로). 같은 날 다시 돌면 그날의 파일을 갈아 쓴다.
-- 사본은 도는 중의 일관된 모습이다(SQLite `VACUUM INTO` — 커밋된 것만). 임시 이름에 다 쓰고 열어서 판의 표가 읽히는지 본 뒤에 그날의 이름으로 바꾼다 — 반쯤 쓴 파일이 백업으로 남지 않는다.
-- 실패(폴더를 쓸 수 없음 · 디스크 · 사본이 안 열림 · 이름 바꾸기)는 error 로그 한 줄과 알림 한 건(사건 `backup_failed` — 같은 날은 한 번)으로 드러나고, 감시와 기록은 그대로 돈다. 대기 자리는 하지 않고, 저장소 없이 뜬 자리는 warn 한 줄로 건너뛴다.
-- **끄는 법 · 시각 바꾸기**: `.env` 에 `ALERT_BACKUP_CRON=`(빈 값)이면 끔, `ALERT_BACKUP_CRON=0 10 4 * * *` 꼴(초 분 시 일 월 요일 · KST)이면 그 시각. 다시 띄워야 반영된다.
-- **되살리는 법**:
-  1. 알림 서버를 멈춘다(두 자리 모두 — `docker compose stop alert-blue alert-green`).
-  2. `data/alert.db` 를 다른 이름으로 옮겨 두고, 같은 자리의 `alert.db-wal` · `alert.db-shm` 도 치운다(남겨 두면 옛 일지가 사본 위에 얹힌다).
-  3. 고른 사본을 `data/alert.db` 로 복사한다(`cp data/backup/alert-YYYYMMDD.db data/alert.db` — 파일의 주인 · 권한은 원래의 `alert.db` 와 같게).
-  4. 다시 띄운다. 그 사본에 **적용된 최신 판**의 감시 대상으로 뜨고, 사본 뒤에 생긴 판 · 사건 · 상태는 없다(`GET /settings` 의 `revision` · `GET /monitors` 로 확인).
-- **한계**: 사본은 같은 디스크(같은 볼륨)에 있다 — 디스크가 통째로 죽거나 서버를 잃으면 함께 잃는다. 다른 서버로 옮기는 것은 아직 없다.
+- **어디에 · 언제 · 몇 개**: 매일 04:10(KST) 감시를 맡은 자리가 데이터 폴더(`ALERT_DATA_PATH` 의 폴더 — 운영은 `./data`)의 `backup/alert-YYYYMMDD.db`(날짜는 KST)에 사본을 만든다. 그날의 사본과 그보다 앞의 날짜 여섯, 모두 일곱 개를 남긴다. 지우는 것은 `backup/` 바로 안의 `alert-YYYYMMDD.db` 꼴 평범한 파일뿐이다(다른 이름 · 하위 폴더 · 링크는 그대로). 같은 날 다시 돌면 그날의 파일을 갈아 쓴다.
+- 사본은 도는 중의 일관된 모습이다(SQLite `VACUUM INTO` — 커밋된 것만). 임시 이름(`.alert-YYYYMMDD.db.<무작위>.tmp`)에 다 쓰고, 따로 열어 **적용된 판이 한 줄 이상** 읽히는지 본 뒤에 그날의 이름으로 바꾼다 — 반쯤 쓴 파일이나 확인에서 떨어진 사본은 그날의 이름을 얻지 못하고, 같은 날의 앞 사본은 그대로 남는다.
+- 실패는 error 로그 한 줄(실패마다)과 알림 한 건(사건 `backup_failed` — 같은 날은 한 번)으로 드러나고, 감시와 기록은 그대로 돈다. 대기 자리는 하지 않고, 저장소 없이 뜬 자리는 warn 한 줄로 건너뛴다. 로그 · 알림에는 갈래 낱말과 `backup/` 아래의 이름만 실린다(절대 경로 · 예외의 문구 없음).
+- **끄는 법 · 시각 바꾸기**: `.env` 에 `ALERT_BACKUP_CRON=`(빈 값) 또는 `ALERT_BACKUP_CRON=-` 이면 끔, `ALERT_BACKUP_CRON=0 10 4 * * *` 꼴(여섯 칸: 초 분 시 일 월 요일 · KST)이면 그 시각. 다시 띄워야 반영된다. 꼴이 틀린 값(다섯 칸 등)이면 알림 서버는 뜨고 백업만 예약되지 않는다 — error 한 줄과 `schedule_invalid` 알림 한 건(뜰 때 · 감시를 맡은 자리만).
+
+### 도는지 확인하는 법
+
+- `ls -l data/backup/` — 오늘(KST) 날짜의 `alert-YYYYMMDD.db` 가 있고 시각이 04:10 무렵인가, 일곱 개 안팎인가.
+- 로그: `docker logs alert-app-blue 2>&1 | grep 'backup written'`(맡은 자리의 이름으로) — `backup written: backup/alert-YYYYMMDD.db (kept 7 · removed n)`.
+- **백업이 아예 돌지 않은 날은 알림이 없다**(예약이 꺼짐 · 맡은 자리가 그 시각에 없었음 · 앱이 죽어 있었음). 실패 알림이 없다는 것이 백업이 됐다는 뜻은 아니다 — 가끔 위의 둘로 본다.
+
+### 실패 알림의 갈래별로 볼 것
+
+| 갈래 | 뜻 | 볼 것 |
+|---|---|---|
+| `folder_unwritable` | `backup/` 을 만들 수 없다 | `data/` 의 권한 · `backup` 이라는 이름의 파일이 막고 있지 않은가 |
+| `copy_failed` | 사본을 쓰지 못했다 | 디스크 여유(`df -h`) · `backup/` 의 쓰기 권한 · `alert.db` 가 열리는가 |
+| `copy_unreadable` | 쓴 사본에서 적용된 판이 읽히지 않는다 | 원본에 적용된 판이 있는가(`GET /settings` 의 `revision` · `emergency_reason`) · 원본이 깨지지 않았는가 |
+| `rename_failed` | 다 쓴 사본을 그날의 이름으로 바꾸지 못했다 | 그날의 이름에 폴더 등 다른 것이 있지 않은가 · 권한 |
+| `cleanup_failed` | **사본은 만들었고** 옛 사본을 지우지 못했다 | `backup/` 안 파일의 주인 · 권한 · 사본이 쌓이는 디스크 |
+| `schedule_invalid` | `ALERT_BACKUP_CRON` 의 꼴이 틀려 예약되지 않았다 | `.env` 의 값을 여섯 칸으로 고치고 다시 띄운다 |
+
+- warn `copies named after today`: 오늘보다 앞날인 이름(서버 시계가 앞섰던 흔적 · 손으로 둔 파일 · 날짜로 읽히지 않는 여덟 자리)의 사본이 있다. 일곱에 세지도 지우지도 않는다 — 필요 없으면 손으로 지운다.
+- warn `is a symbolic link`: `backup/` 이 링크다. 사본은 링크 너머에 만들지만 정리하지 않는다(링크 너머의 파일을 지우지 않는다) — 사본이 쌓이므로 링크를 풀거나 손으로 지운다.
+- 사본을 쓰던 중에 프로세스가 죽으면 `backup/.alert-*.tmp` 가 남는다. 저절로 지우지 않으므로 손으로 지운다(쓰는 중이 아닐 때 — 04:10 무렵을 피해).
+
+### 되살리는 법
+
+배포 중이 아닐 때 한다. 멈춰 있는 동안 집 밖의 감시자(엣지)가 알림 서버 끊김을 알린다 — 그 알림은 이 작업 때문이다.
+
+1. 지금 떠 있는 자리를 적어 두고(`docker ps --filter name=alert-app`) 멈춘다 — `docker compose stop alert-blue alert-green`.
+2. 원본 세 파일 `alert.db` · `alert.db-wal` · `alert.db-shm` 을 **함께** 다른 곳으로 옮겨 둔다(컨테이너가 root 라 `sudo`). `-wal` · `-shm` 을 남겨 두면 옛 일지가 사본 위에 얹힌다.
+   `sudo mkdir -p data/replaced && sudo mv data/alert.db data/alert.db-wal data/alert.db-shm data/replaced/`(없는 파일은 빼고)
+3. 고른 사본을 복사하고 주인 · 권한을 옮겨 둔 원본과 같게 맞춘다:
+   `sudo cp data/backup/alert-YYYYMMDD.db data/alert.db && sudo chown --reference=data/replaced/alert.db data/alert.db && sudo chmod --reference=data/replaced/alert.db data/alert.db`
+4. **1에서 떠 있던 자리만** 다시 띄운다(`docker compose up -d alert-blue` 처럼 — 두 자리를 함께 띄우지 않는다. 자리를 바꾸는 것은 ci-cd 저장소 README 의 "무중단 배포" 절차로). 그 사본에 **적용된 최신 판**의 감시 대상으로 뜨고, 사본 뒤에 생긴 판 · 사건 · 상태는 없다(`GET /settings` 의 `revision` · `GET /monitors` 로 확인).
+
+### 디스크와 한계
+
+- 디스크: DB 크기 × 7, 쓰는 동안은 임시 사본 하나가 더(× 8).
+- 사본은 같은 디스크(같은 볼륨)에 있다 — 디스크가 통째로 죽거나 서버를 잃으면 함께 잃는다. 다른 서버로 옮기는 것은 아직 없다.
+- 원본이 비거나 잘못된 채로(적용된 판은 있지만 기록이 사라진 DB 등) 일주일이 지나면 좋은 사본이 모두 밀려난다 — 이상을 알게 되면 먼저 `backup/` 의 사본을 다른 곳에 복사해 둔다.
 
 ## 구동
 
