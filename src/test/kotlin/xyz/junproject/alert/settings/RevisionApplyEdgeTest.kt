@@ -96,10 +96,15 @@ class RevisionApplyEdgeTest {
         val raw = lab.db()
         raw.jdbc.execute("CREATE TRIGGER block_settings BEFORE INSERT ON incident WHEN NEW.kind = 'settings_change' " +
             "BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+        raw.jdbc.update(
+            "INSERT INTO monitor_state (name, status, consecutive_failures, down_since, last_alert_at, last_reason, updated_at) VALUES (?,?,?,?,?,?,?)",
+            "ghost", "DOWN", 5, "2026-12-10T00:00:00Z", "2026-12-10T00:00:00Z", "status 503", "2026-12-10T00:00:00.000Z",
+        )                                                                                                           // 도는 판(1)에 없는 이름
 
         alert.runRound()
         assertNull(raw.appliedAt(2), "실패한 적용의 표식이 남았다")
         assertEquals("DOWN", raw.stateRows()["beta"]?.get("status"), "실패한 적용의 줄 지우기가 남았다")
+        assertTrue(raw.stateRows().containsKey("ghost"), "적용이 실패한 바퀴가 바퀴마다의 지우기를 했다")
         assertEquals(0, alert.incidentsOf("settings_change").size)
 
         // 그 뒤 이 자리의 다른 기록이 다른 연결에서 보인다
@@ -149,22 +154,43 @@ class RevisionApplyEdgeTest {
     // ---------------------------------------------------------------- 깨진 판
 
     @Test
-    fun `글이 깨진 판이 있어도 목록 · 한 판 읽기가 500 이 아니고 같은 목록으로 새 판을 써 벗어나 다음 바퀴에 적용된다`() {
+    fun `글이 깨진 판은 읽을 수 없음으로 드러나고 되돌릴 수 없으며 같은 목록으로 새 판을 써 벗어나 다음 바퀴에 적용된다`() {
         val alert = lab.start()
         val gammaList = listOf(monitor("alpha"), monitor("gamma", "MONITOR_GAMMA_URL"))
         created(alert.postRevision(1, gammaList))
-        alert.runRound()                                                                                            // 2 적용
+        lab.set("gamma", "/health", FakeTargets.Behavior.DOWN)
+        alert.runRounds(3)                                                                                          // 2 적용 · gamma DOWN
+        assertEquals("DOWN", lab.db().stateRows()["gamma"]?.get("status"), "준비")
         lab.db().jdbc.update("UPDATE settings_revision SET monitors = 'not json' WHERE id = 2")                     // DB 를 손으로 고쳤다
 
         val list = alert.get("/settings/revisions")
         assertEquals(200, list.status, list.text)
-        val one = nodes(list.json().path("data").path("revisions")).single { it.path("id").asInt() == 1 }
+        val entries = nodes(list.json().path("data").path("revisions"))
+        val one = entries.single { it.path("id").asInt() == 1 }
+        val two = entries.single { it.path("id").asInt() == 2 }
+        assertTrue(one.path("readable").isBoolean && one.path("readable").asBoolean(), "읽히는 판: $one")
         assertEquals("seed", one.path("created_by").asString(), list.text)
         assertEquals(2, one.path("monitor_count").asInt(), list.text)
-        assertNotEquals(500, alert.get("/settings/revisions/2").status, "깨진 판 읽기가 500")
+        assertTrue(two.path("readable").isBoolean && !two.path("readable").asBoolean(), "깨진 판: $two")
+        assertTrue(two.path("monitor_count").isNull, "깨진 판의 monitor_count: $two")
+        assertTrue(two.path("summary").isNull, "깨진 판의 summary: $two")
+
+        val broken = alert.get("/settings/revisions/2")
+        assertEquals(200, broken.status, broken.text)
+        assertFalse(broken.json().path("data").path("readable").asBoolean(true), broken.text)
+        assertTrue(broken.json().path("data").path("monitors").isNull, broken.text)
         val first = alert.get("/settings/revisions/1")
         assertEquals(200, first.status, first.text)
+        assertTrue(first.json().path("data").path("readable").asBoolean(false), first.text)
         assertEquals(listOf("alpha", "beta"), nodes(first.json().path("data").path("monitors")).map { it.path("name").asString() })
+
+        val restoreBroken = alert.post("/settings/revisions/2/restore", """{"requested_by":"jun","base_revision":2}""")
+        assertEquals(422, restoreBroken.status, restoreBroken.text)
+        // 검사 422 의 꼴(`errors[]` 의 code)이든 error.code 든 — 계약은 낱말만 정한다
+        val error = restoreBroken.json().path("error")
+        val codes = listOf(error.path("code").asString()) + nodes(error.path("errors")).map { it.path("code").asString() }
+        assertTrue("unreadable_revision" in codes, "깨진 판으로 되돌리기의 사유가 unreadable_revision 이 아니다: ${restoreBroken.text}")
+        assertEquals(409, alert.post("/settings/revisions/2/restore", """{"requested_by":"jun","base_revision":1}""").status, "낡은 base 의 409 가 먼저")
 
         val fixed = alert.postRevision(2, gammaList)                                                                // 깨지기 전과 같은 목록
         assertEquals(201, fixed.status, "같은 목록 견주기에서 넘어졌다: ${fixed.text}")
@@ -172,5 +198,15 @@ class RevisionApplyEdgeTest {
         alert.runRound()
         assertEquals(3, alert.settings().path("revision").asInt(), "고친 판이 적용되지 않았다")
         assertNotNull(lab.db().appliedAt(3))
+
+        // 깨진 판 다음의 판이 gamma 를 빼면 — 앞 판과의 차이를 알 수 없어도 닫힌 DOWN 은 사건에 실린다
+        lab.db().jdbc.update("UPDATE settings_revision SET monitors = 'not json' WHERE id = 3")
+        created(alert.postRevision(3, listOf(monitor("alpha"))))
+        alert.runRound()
+        assertEquals(4, alert.settings().path("revision").asInt())
+        val change = alert.incidentsOf("settings_change").first()
+        assertEquals("4", change.path("key").asString(), "$change")
+        assertTrue(change.path("detail").asString().contains("gamma"), "닫힌 DOWN 의 이름이 없다: $change")
+        assertFalse(lab.db().stateRows().containsKey("gamma"))
     }
 }
