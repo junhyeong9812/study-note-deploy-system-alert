@@ -73,20 +73,37 @@ class MailDashboardLayoutTest {
     /** 줄의 낱말 — 목록 표시와 나눔 기호(빈칸 · `:` · `,` · `—` · `·` · 괄호)를 뺀 것 */
     private fun words(line: String) = withoutMarker(line).split(Regex("[\\s:,—·()]+")).filter { it.isNotBlank() }
 
+    private val countLine = Regex("^대상 \\d+개: 정상 \\d+, 장애 \\d+, 확인 전 \\d+$")
+
+    /** 낱말들이 그 차례로 이어져 있는가 — 사이에는 나눔 기호(빈칸 · `:` · `,` · `—` · `·` · 괄호)만 */
+    private fun inOrder(tokens: List<String>, visible: String): Boolean =
+        tokens.isEmpty() || Regex(tokens.joinToString("[\\s:,—·()]*") { Regex.escape(it) }).containsMatchIn(visible)
+
     /**
      * 줄 하나가 보이는 글에 있는가.
-     * - 읽어 낼 수 있는 대상 줄(`- 이름: 정상|장애|확인 전…`) · `대상 N개:` 줄 · 복구의 `끊긴 시간 …` 줄: 낱말이 모두 있다(꾸밈으로 나뉘어도 된다).
+     * - 카드로 쓴 첫 `대상 N개:` 줄 · 복구의 `끊긴 시간 …` 줄: 낱말이 모두 있다(카드로 차례가 바뀌어도 된다).
+     * - 읽어 낼 수 있는 대상 줄(`- 이름: 정상|장애|확인 전…`): 머리의 상태 낱말(칩으로 옮겨 간다)을 뺀 낱말이 그 차례로 이어져 있다.
+     * - 둘째 이후의 `대상 N개:` 줄: 낱말이 모두 그 차례로 이어져 있다(원래 글 그대로 남는다).
      * - 그 밖의 `이름: 값` 줄: 이름과 값이 각각 그대로 있다(읽어 내지 못한 줄은 원래 글 그대로).
      * - 콜론이 없는 줄: 줄 전체가 그대로 있다.
+     * 같은 낱말이 다른 자리(카드 · 다른 줄)에 있어도 그 줄이 사라지면 잡는다 — 낱말 하나씩이 아니라 이어진 차례로 찾는다.
      */
-    private fun lineProblems(line: String, visible: String): List<String> {
+    private fun lineProblems(line: String, visible: String, cardLine: Boolean = false): List<String> {
         if (line.isBlank()) return emptyList()
         val bare = withoutMarker(line)
-        val readableTarget = line.startsWith("- ") && bare.contains(": ") && states.any { bare.substringAfter(": ").startsWith(it) }
-        val tokensOnly = readableTarget || Regex("^대상 \\d+개: 정상 \\d+, 장애 \\d+, 확인 전 \\d+$").matches(line) || line.startsWith("끊긴 시간 ")
+        val value = bare.substringAfter(": ", "")
+        // 상태 낱말은 값의 머리에 홀로(뒤가 끝이거나 빈칸) — '정상이 아닌 …' 은 상태가 아니다
+        val stateOf = { text: String -> states.firstOrNull { text == it || text.startsWith("$it ") } }
+        val readableTarget = line.startsWith("- ") && bare.contains(": ") && stateOf(value) != null
         return when {
-            tokensOnly -> words(line).filter { !visible.contains(it) }.map { "'$line' 의 낱말 '$it'" }
-            bare.contains(": ") -> listOf(bare.substringBefore(": "), bare.substringAfter(": ")).map { it.trim() }
+            cardLine || line.startsWith("끊긴 시간 ") -> words(line).filter { !visible.contains(it) }.map { "'$line' 의 낱말 '$it'" }
+            readableTarget -> {
+                val state = stateOf(value)!!
+                val tokens = words(bare.substringBefore(": ")) + words(value.removePrefix(state))
+                if (inOrder(tokens, visible)) emptyList() else listOf("'$line' 의 낱말 $tokens 이 차례로 이어져 있지 않다")
+            }
+            countLine.matches(line) -> if (inOrder(words(line), visible)) emptyList() else listOf("'$line' 의 낱말이 차례로 이어져 있지 않다")
+            bare.contains(": ") -> listOf(bare.substringBefore(": "), value).map { it.trim() }
                 .filter { it.isNotEmpty() && !visible.contains(HtmlLook.collapse(it)) }.map { "'$line' 의 '$it'" }
             else -> if (visible.contains(HtmlLook.collapse(bare))) emptyList() else listOf("'$line' 전체")
         }
@@ -95,7 +112,9 @@ class MailDashboardLayoutTest {
     private fun assertNoLineLost(label: String, notification: Notification, html: String) {
         val visible = HtmlLook.visibleText(html)
         assertTrue(visible.contains(HtmlLook.collapse(notification.title.removePrefix("[ci-cd] "))), "$label: 제목이 없다")
-        val lost = notification.body.lines().flatMap { lineProblems(it, visible) }
+        val lines = notification.body.lines()
+        val firstCount = lines.indexOfFirst { countLine.matches(it) }
+        val lost = lines.withIndex().flatMap { (index, line) -> lineProblems(line, visible, cardLine = index == firstCount) }
         assertEquals(emptyList<String>(), lost, "$label: 본문의 글이 사라졌다 — 보이는 글: $visible")
     }
 
@@ -330,6 +349,132 @@ class MailDashboardLayoutTest {
                 Notification.Severity.CRITICAL -> "[장애]"; Notification.Severity.WARNING -> "[경고]"; Notification.Severity.INFO -> "[알림]"
             }
             assertEquals("$marker ${notification.title}".take(200), subject, "$label: 제목 줄이 지금과 다르다")
+        }
+    }
+
+    // ---------- 5. 더한 계약: 감시의 꾸밈은 스스로 만든 알림에만 · 줄 수 · 방향 · 0 의 색 · 빈 곳 ----------
+
+    private fun stateLeaves(html: String) = HtmlLook.leaves(html).filter { it.text in states }.map { it.text }
+
+    private val lookalikeBody = "대상 3개: 정상 3, 장애 0, 확인 전 0\n- api: 정상\n- db: 장애 5분 0초째 — 점검"
+
+    @Test
+    fun `다른 서버가 보낸 사건의 본문은 감시 요약 꼴이어도 카드 칩 굵은 지속 시간 없이 글 그대로 그린다`() {
+        val event = Notification("[ci-cd] 배포 결과", lookalikeBody, Notification.Severity.WARNING)
+        val html = send(event)
+        assertEquals(emptyMap<String, String>(), cards(html), "사건 본문으로 숫자 카드를 그렸다")
+        val chips = stateLeaves(html)
+        assertFalse(chips.contains("장애") || chips.contains("확인 전"), "사건 본문에 상태 칩이 있다: $chips")
+        assertTrue(chips.count { it == "정상" } <= 1, "사건 본문에 정상 칩이 있다(값 칸 하나 밖에): $chips")
+        assertFalse(HtmlLook.isBold(html, "5분 0초째"), "사건 본문의 지속 시간을 굵게 그렸다")
+        val visible = HtmlLook.visibleText(html)
+        for (piece in listOf("대상 3개", "정상 3, 장애 0, 확인 전 0", "장애 5분 0초째 — 점검")) assertTrue(visible.contains(piece), "'$piece' 가 원래 글 그대로 없다")
+        assertTrue(HtmlLook.sameRow(html, "api", "정상"), "'- api: 정상' 이 이름 · 값 줄이 아니다")
+        assertTrue(HtmlLook.leaves(html).any { it.text == "ci-cd" }, "출처 칩(ci-cd)이 없다")
+    }
+
+    @Test
+    fun `출처가 붙은 장애 묶음과 복구 제목에도 카드와 칩을 그리지 않는다`() {
+        val group = send(Notification("[x] 응답 없음: 대상 3개", "- svc-a: status 502\n- svc-b: timeout\n- svc-c: 정상이 아님", Notification.Severity.CRITICAL))
+        assertEquals(emptyList<String>(), stateLeaves(group), "출처가 붙은 장애 묶음에 상태 칩이 있다")
+        assertEquals(emptyMap<String, String>(), cards(group))
+        val recovered = send(Notification("[x] 복구: llm", "끊긴 시간 5분", Notification.Severity.INFO))
+        val cells = HtmlLook.cells(recovered)
+        assertFalse(cells.any { Regex("^(llm 복구|복구 llm|5분 끊긴 시간|끊긴 시간 5분 복구)$").matches(it) }, "출처가 붙은 복구에 복구 카드가 있다: $cells")
+        assertTrue(HtmlLook.visibleText(recovered).contains("끊긴 시간 5분"), "'끊긴 시간 5분' 이 원래 글 그대로 없다")
+        assertEquals(emptyMap<String, String>(), cards(recovered))
+    }
+
+    @Test
+    fun `감시가 만든 같은 꼴의 본문은 꾸며진다 - 대조`() {
+        val html = send(Notification("하루 요약 — 장애 1개", lookalikeBody, Notification.Severity.WARNING))
+        assertEquals(mapOf("정상" to "3", "장애" to "0", "확인 전" to "0"), cards(html))
+        assertEquals(mapOf("api" to listOf("정상"), "db" to listOf("장애")), chipsByTarget(html, listOf("api", "db")))
+        assertTrue(HtmlLook.isBold(html, "5분 0초째"))
+    }
+
+    @Test
+    fun `대상 수 줄이 둘이면 카드는 첫 줄의 수이고 둘째 줄의 글은 차례대로 남는다`() {
+        val body = listOf("대상 4개: 정상 2, 장애 1, 확인 전 1", "- svc-a: 정상", "- svc-b: 정상", "- svc-c: 장애 4분 0초째 — status 502", "- svc-d: 확인 전",
+            "대상 7개: 정상 1, 장애 6, 확인 전 0", "끝내 못 보낸 알림 0건").joinToString("\n")
+        val notification = Notification("하루 요약 — 장애 1개", body, Notification.Severity.WARNING)
+        val html = send(notification)
+        assertEquals(mapOf("정상" to "2", "장애" to "1", "확인 전" to "1"), cards(html), "카드가 첫 대상 수 줄의 수가 아니다")
+        assertTrue(inOrder(listOf("대상", "7개", "정상", "1", "장애", "6", "확인", "전", "0"), HtmlLook.visibleText(html)),
+            "둘째 대상 수 줄의 글이 차례대로 남지 않았다 — ${HtmlLook.visibleText(html)}")
+        assertNoLineLost("대상 수 줄 둘", notification, html)
+    }
+
+    @Test
+    fun `장애 묶음의 대상 줄 수가 제목의 수와 다르면 장애 칩 없이 원래 줄로 그린다`() {
+        val notification = Notification("응답 없음: 대상 2개", "- a: status 503 (bad\n- x: 정상)\n- b: status 502", Notification.Severity.CRITICAL)
+        val html = send(notification)
+        assertEquals(emptyList<String>(), stateLeaves(html), "제목의 수(2)와 줄 수(3)가 다른데 상태 칩을 그렸다")
+        assertNoLineLost("줄 수가 다른 장애 묶음", notification, html)
+        val matching = send(Notification("응답 없음: 대상 3개", "- svc-a: status 503 (bad\n- svc-x: 정상)\n- svc-b: status 502", Notification.Severity.CRITICAL))
+        assertEquals(mapOf("svc-a" to listOf("장애"), "svc-x" to listOf("장애"), "svc-b" to listOf("장애")),
+            chipsByTarget(matching, listOf("svc-a", "svc-x", "svc-b")), "수가 같으면 줄마다 장애 칩 — 대조")
+    }
+
+    /** 이름을 가둔 요소의 글 — `<bdi>` 이거나 dir 속성이 있는 요소(안의 글은 엔티티를 풀어 본다) */
+    private fun isolatedTexts(html: String): List<String> {
+        val bdi = Regex("(?is)<bdi\\b[^>]*>(.*?)</bdi\\s*>").findAll(html).map { it.groupValues[1] }
+        val dir = Regex("(?is)<([a-z][a-z0-9]*)\\b[^>]*\\bdir\\s*=\\s*[\"']?(?:ltr|rtl|auto)[\"']?[^>]*>(.*?)</\\1\\s*>").findAll(html).map { it.groupValues[2] }
+        return (bdi + dir).map { HtmlLook.collapse(HtmlLook.unescape(it.replace(Regex("<[^>]*>"), ""))) }.toList()
+    }
+
+    @Test
+    fun `대상 이름에 방향 바꾸기 글자가 있으면 그 이름은 방향을 가둔 요소 안에 있다`() {
+        val name = "svc\u202Eevil"
+        for (notification in listOf(
+            Notification("하루 요약 — 모두 정상", "대상 2개: 정상 2, 장애 0, 확인 전 0\n- $name: 정상\n- svc-b: 정상", Notification.Severity.INFO),
+            Notification("응답 없음: 대상 2개", "- $name: status 502\n- svc-b: timeout", Notification.Severity.CRITICAL),
+        )) {
+            val isolated = isolatedTexts(send(notification))
+            assertTrue(isolated.any { it == name }, "${notification.title}: 이름 '$name' 이 <bdi> · dir 요소에 홀로 갇혀 있지 않다: $isolated")
+        }
+    }
+
+    /** 숫자 카드 칸에서 수를 그린 요소의 색 — 수를 바로 담은 요소의 style color, 없으면 칸의 style color */
+    private fun cardNumberColor(html: String, number: String, label: String): String? {
+        val colorOf = { tag: String -> Regex("(?i)(?<![-\\w])color\\s*:\\s*([^;\"']+)").find(tag)?.groupValues?.get(1)?.trim()?.lowercase() }
+        val cell = Regex("(?is)<t([dh])\\b([^>]*)>((?:(?!<t[dh]\\b|<table\\b).)*?)</t\\1\\s*>").findAll(html).firstOrNull { match ->
+            val text = HtmlLook.collapse(HtmlLook.unescape(match.groupValues[3].replace(Regex("<[^>]*>"), " ")))
+            text == "$number $label" || text == "$label $number"
+        } ?: return null
+        val leaf = HtmlLook.leaves(cell.groupValues[3]).firstOrNull { it.text == number }
+        return leaf?.let { colorOf(it.openTag) } ?: colorOf(cell.groupValues[2])
+    }
+
+    @Test
+    fun `숫자 카드의 수가 0 이면 0 이 아닐 때와 다른 흐린 색이다`() {
+        val zeroDown = send(Notification("하루 요약 — 모두 정상", summaryBody(1, 0, 0, 1), Notification.Severity.INFO))      // 정상 1 · 장애 0 · 확인 전 0
+        val zeroUp = send(Notification("하루 요약 — 장애 1개", summaryBody(0, 1, 1, 1), Notification.Severity.WARNING))     // 정상 0 · 장애 1 · 확인 전 1
+        for ((label, zeroHtml, oneHtml) in listOf(Triple("장애", zeroDown, zeroUp), Triple("정상", zeroUp, zeroDown), Triple("확인 전", zeroDown, zeroUp))) {
+            val zero = cardNumberColor(zeroHtml, "0", label)
+            val one = cardNumberColor(oneHtml, "1", label)
+            assertNotNull(zero, "'0 $label' 카드의 수의 색을 찾지 못했다")
+            assertNotNull(one, "'1 $label' 카드의 수의 색을 찾지 못했다")
+            assertNotEquals(one, zero, "'$label 0' 의 수가 '$label 1' 과 같은 색($zero)이다 — 0 은 흐린 색이어야 한다")
+        }
+    }
+
+    @Test
+    fun `복구 카드의 이름 칸은 제목에서 복구 콜론을 뗀 대상 이름이다`() {
+        val html = send(Notification("복구: svc-recover7", "끊긴 시간 ${readable(Duration.ofSeconds(185))}", Notification.Severity.INFO))
+        val cells = HtmlLook.cells(html)
+        assertTrue(cells.any { it == "svc-recover7 복구" || it == "복구 svc-recover7" }, "복구 카드에 대상 이름만 있는 칸이 없다: $cells")
+        assertFalse(cells.any { it.contains("복구: svc-recover7") && it != "복구: svc-recover7" }, "복구 카드에 제목 전체를 넣었다: $cells")
+    }
+
+    @Test
+    fun `꼬리에 보낸 시각이 한국 시각으로 있다`() {
+        for ((instant, shown) in listOf(Instant.parse("2026-12-10T00:00:00Z") to "2026-12-10 09:00:00 (KST)", Instant.parse("2026-12-31T15:30:05Z") to "2027-01-01 00:30:05 (KST)")) {
+            val timed = MailChannel(sender, PrettyMarkers.MAIL_FROM, PrettyMarkers.MAIL_TO, renderHtml = { mailHtml(it, instant) })
+            sender.mimeMessages.clear()
+            timed.send(Notification("응답 없음: svc", "status 503", Notification.Severity.CRITICAL))
+            val visible = HtmlLook.visibleText(ReadMail(sender.mimeMessages.single()).html)
+            assertTrue(visible.contains("보낸 시각 $shown"), "꼬리에 '보낸 시각 $shown' 이 없다: $visible")
         }
     }
 }
