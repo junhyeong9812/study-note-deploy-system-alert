@@ -1,8 +1,14 @@
 package xyz.junproject.alert
 
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.scheduling.annotation.Scheduled
+import org.springframework.scheduling.annotation.SchedulingConfigurer
+import org.springframework.scheduling.config.CronTask
+import org.springframework.scheduling.config.ScheduledTaskRegistrar
+import org.springframework.scheduling.support.CronTrigger
 import org.springframework.stereotype.Component
+import xyz.junproject.alert.backup.DatabaseBackup
 import xyz.junproject.alert.incident.Incident
 import xyz.junproject.alert.monitor.MonitorRound
 import xyz.junproject.alert.notify.FallbackNotifier
@@ -11,15 +17,18 @@ import xyz.junproject.alert.notify.NotificationChannel
 import xyz.junproject.alert.summary.DailySummary
 import java.time.Duration
 import java.time.Instant
+import java.time.ZoneId
 
-/** 주기 작업 — 30초마다 한 바퀴, 매일 09:00(KST) 요약, 하루 한 번 오래된 기록 삭제 */
+/** 주기 작업 — 30초마다 한 바퀴, 매일 09:00(KST) 요약, 하루 한 번 오래된 기록 삭제, 매일 04:10(KST) `alert.db` 백업 */
 @Component
 class AlertSchedule(
     private val round: MonitorRound,
     private val notifier: FallbackNotifier,
     private val channels: List<NotificationChannel>,
     private val storeHolder: StoreHolder,
-) {
+    private val backup: DatabaseBackup,
+    @Value("\${alert.backup-cron:0 10 4 * * *}") private val backupCron: String,
+) : SchedulingConfigurer {
     private val log = LoggerFactory.getLogger("alert")
 
     @Scheduled(fixedDelayString = "\${alert.round-interval-ms:30000}", initialDelayString = "\${alert.round-initial-delay-ms:5000}")
@@ -52,6 +61,20 @@ class AlertSchedule(
         runCatching { storeHolder.store?.deleteOlderThan(Instant.now().minus(Duration.ofDays(30))) }
             .onSuccess { log.info("alert:alert:deleted {} incidents older than 30 days", it ?: 0) }
             .onFailure { log.warn("alert:alert:retention failed: {}", it.message) }
+    }
+
+    /** 백업의 예약 — 빈 값이면 등록하지 않는다(끔). `@Scheduled` 의 cron 은 빈 값을 받지 않아 여기서 건다. */
+    override fun configureTasks(registrar: ScheduledTaskRegistrar) {
+        if (backupCron.isNotBlank()) registrar.addCronTask(CronTask({ backupDatabase() }, CronTrigger(backupCron, ZoneId.of(SUMMARY_ZONE))))
+    }
+
+    /** 예약 입구 — 지금 시각으로 한 번 백업한다 */
+    fun backupDatabase() = backupDatabase(Instant.now())
+
+    /** [now] 를 지금으로 보고 백업한다 — 감시를 맡은 자리만(대기 자리는 로그도 남기지 않는다). 실패는 던지지 않고 로그 · 알림으로 드러낸다. */
+    fun backupDatabase(now: Instant) {
+        if (!round.active) return
+        backup.run(now)
     }
 
     companion object {

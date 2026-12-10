@@ -292,6 +292,18 @@ class IncidentStore(private val jdbc: JdbcTemplate) {
         row.getInt("id"), row.getString("created_at"), row.getString("created_by"), row.getString("monitors"), row.getString("applied_at"),
     )
 
+    /**
+     * 저장소 전체의 일관된 사본을 [target](아직 없는 파일)에 쓴다 — `VACUUM INTO` 는 읽기 트랜잭션 하나의 모습을 옮기므로
+     * 도는 중에도 커밋된 것만 · 묶음째로 든다(파일을 그냥 복사하면 `-wal` 에 있는 커밋을 잃는다).
+     * 단순화: 같은 연결을 쓰므로 사본을 쓰는 동안 이 자리의 다른 기록은 이 잠금에서 기한 없이 기다린다(다른 자리의 쓰기는 WAL 이라 막히지 않는다) —
+     * 잰 값(12-10 · 개발 기기): 8MB 에 약 50ms · 80MB 에 약 0.2초 · 400MB 에 약 0.85초. 저장소가 GB 단위로 커져 기다림이 감시 바퀴(30초)에
+     * 견줄 만해지면 백업을 따로 연 연결로 옮긴다.
+     */
+    @Synchronized
+    fun copyInto(target: java.nio.file.Path) {
+        jdbc.update("VACUUM INTO ?", target.toString())
+    }
+
     /** 지운 행 수(알림 기록 + 상태 변화) */
     @Synchronized
     fun deleteOlderThan(cutoff: Instant): Int =

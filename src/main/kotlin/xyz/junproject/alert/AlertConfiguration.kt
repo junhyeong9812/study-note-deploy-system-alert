@@ -12,6 +12,7 @@ import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.datasource.SingleConnectionDataSource
 import org.springframework.mail.javamail.JavaMailSender
 import tools.jackson.databind.ObjectMapper
+import xyz.junproject.alert.backup.DatabaseBackup
 import xyz.junproject.alert.event.EventIntake
 import xyz.junproject.alert.incident.IncidentStore
 import xyz.junproject.alert.monitor.ActiveSlot
@@ -28,6 +29,8 @@ import xyz.junproject.alert.settings.MonitorRevisions
 import xyz.junproject.alert.settings.TestSend
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Path
+import java.time.ZoneId
 
 /** 조립 — 환경변수에서 연결 정보를 읽어 구성 요소를 엮는다. 채널 주소 같은 비밀값은 로그에 내지 않는다. */
 @Configuration
@@ -118,6 +121,15 @@ class AlertConfiguration {
         return MonitorRound(monitorSet.definitions, HttpMonitorProbe(objectMapper), MonitorTracker(), notifier, storeHolder.store,
             activeSlot = activeSlot, monitorSet = monitorSet, monitorSetSource = revisions)
     }
+
+    /** `alert.db` 의 하루 백업 — 데이터 폴더(`alert.data-path` 의 부모) 아래 `backup/` 에 */
+    @Bean
+    fun databaseBackup(
+        storeHolder: StoreHolder,
+        notifier: FallbackNotifier,
+        @Value("\${alert.data-path:data/alert.db}") dataPath: String,
+    ) = DatabaseBackup(storeHolder.store, Path.of(dataPath).toAbsolutePath().parent.resolve(DatabaseBackup.FOLDER),
+        ZoneId.of(AlertSchedule.SUMMARY_ZONE), notifier)
 
     @Bean
     fun eventIntake(notifier: FallbackNotifier, storeHolder: StoreHolder) = EventIntake(notifier, storeHolder.store)
