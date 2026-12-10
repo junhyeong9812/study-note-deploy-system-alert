@@ -477,4 +477,75 @@ class MailDashboardLayoutTest {
             assertTrue(visible.contains("보낸 시각 $shown"), "꼬리에 '보낸 시각 $shown' 이 없다: $visible")
         }
     }
+
+    // ---------- 6. 더한 계약: 출처 판정은 제목의 줄바꿈에 속지 않는다 · 대상 줄은 하루 요약과 장애 묶음에서만 ----------
+
+    /** 글자 본문 비교 없이 HTML 만 — 제목의 \r\n 은 전송 중 줄 끝이 바뀌어 asText 와 글자까지 견줄 수 없다 */
+    private fun sendHtml(notification: Notification): String {
+        sender.mimeMessages.clear(); sender.simpleMessages.clear()
+        channel.send(notification)
+        assertEquals(0, sender.simpleMessages.size, "HTML 없이 글자로만 보냈다")
+        return ReadMail(sender.mimeMessages.single()).html
+    }
+
+    /**
+     * 감시의 꾸밈이 없다: 숫자 카드 0 · 글이 상태 낱말인 잎은 본문의 `- 이름: <상태>` 줄 수까지(값 칸)이고 배경색이 없다 ·
+     * 지속 시간이 굵지 않다 · 본문 줄의 글이 원래 그대로(이름 · 값 각각, 콜론 없는 줄은 통째로).
+     */
+    private fun assertNotMonitorDecorated(label: String, notification: Notification, html: String) {
+        assertEquals(emptyMap<String, String>(), cards(html), "$label: 숫자 카드를 그렸다")
+        val valueLines = notification.body.lines().count { line -> line.startsWith("- ") && states.any { line.substringAfter(": ", "") == it } }
+        val stateLeaves = HtmlLook.leaves(html).filter { it.text in states }
+        assertTrue(stateLeaves.size <= valueLines, "$label: 글이 상태 낱말인 잎이 값 칸 수($valueLines)보다 많다: ${stateLeaves.map { it.text }}")
+        for (leaf in stateLeaves) {
+            assertFalse(Regex("(?i)background|bgcolor").containsMatchIn(leaf.openTag), "$label: '${leaf.text}' 가 배경색이 있는 칸(칩)이다: ${leaf.openTag}")
+        }
+        Regex("\\d+분 \\d+초째").findAll(notification.body).forEach { duration ->
+            assertFalse(HtmlLook.isBold(html, duration.value), "$label: 지속 시간 '${duration.value}' 를 굵게 그렸다")
+        }
+        val visible = HtmlLook.visibleText(html)
+        for (line in notification.body.lines().filter { it.isNotBlank() }) {
+            val bare = withoutMarker(line)
+            val pieces = if (bare.contains(": ")) listOf(bare.substringBefore(": "), bare.substringAfter(": ")) else listOf(bare)
+            for (piece in pieces.map { it.trim() }.filter { it.isNotEmpty() }) {
+                assertTrue(visible.contains(HtmlLook.collapse(piece)), "$label: '$line' 의 '$piece' 가 원래 글 그대로 없다 — $visible")
+            }
+        }
+    }
+
+    @Test
+    fun `제목 가운데 줄바꿈이 든 바깥 사건도 감시의 꾸밈 없이 그리고 출처 칩과 제목의 낱말은 남는다`() {
+        for ((name, separator) in listOf("LF" to "\n", "CRLF" to "\r\n", "U+2028" to "\u2028", "U+2029" to "\u2029", "U+0085" to "\u0085")) {
+            val event = Notification("[ci-cd] 배포${separator}결과", lookalikeBody, Notification.Severity.WARNING)
+            val html = sendHtml(event)
+            assertNotMonitorDecorated("제목에 $name", event, html)
+            assertTrue(HtmlLook.leaves(html).any { it.text == "ci-cd" }, "제목에 $name: 출처 칩(ci-cd)이 없다")
+            val visible = HtmlLook.visibleText(html)
+            assertTrue(visible.contains("배포") && visible.contains("결과"), "제목에 $name: 제목의 낱말이 없다 — $visible")
+        }
+    }
+
+    @Test
+    fun `대괄호로 시작하지만 출처 꼴이 아닌 제목도 감시의 꾸밈을 하지 않고 글은 모두 보인다`() {
+        for ((title, words) in listOf("[broken 배포 결과" to listOf("broken", "배포", "결과"), "[]" to emptyList(), "[ci-cd]" to listOf("ci-cd"))) {
+            val event = Notification(title, lookalikeBody, Notification.Severity.WARNING)
+            val html = sendHtml(event)
+            assertNotMonitorDecorated("제목 '$title'", event, html)
+            val visible = HtmlLook.visibleText(html)
+            for (word in words) assertTrue(visible.contains(word), "제목 '$title': '$word' 가 보이는 글에 없다 — $visible")
+        }
+    }
+
+    @Test
+    fun `하루 요약과 장애 묶음이 아닌 알림의 대상 꼴 줄은 칩 없이 원래 글로 그린다`() {
+        val cases = listOf(
+            Notification("응답 없음: svc-a", "status 503 (bad\n- x: 정상", Notification.Severity.CRITICAL),
+            Notification("아직 응답 없음: svc-a (${readable(Duration.ofMinutes(30))}째)", "status 503 (bad\n- x: 정상", Notification.Severity.CRITICAL),
+            Notification("복구: svc-a", "끊긴 시간 5분\n- x: 장애", Notification.Severity.INFO),
+            Notification("시험 알림", "알림 설정 화면에서 보낸 시험입니다 — 장애가 아닙니다.\n보낸 사람: jun\n- x: 정상", Notification.Severity.INFO),
+            Notification("설정 변경: 감시 대상 판 4", "- 더함: llm\n- front: 정상", Notification.Severity.WARNING),
+            Notification("응답 없음: 대상 2개", "- svc-a: status 503\n- x: 정상\n- svc-b: status 502", Notification.Severity.CRITICAL),
+        )
+        for (notification in cases) assertNotMonitorDecorated(notification.title, notification, sendHtml(notification))
+    }
 }
