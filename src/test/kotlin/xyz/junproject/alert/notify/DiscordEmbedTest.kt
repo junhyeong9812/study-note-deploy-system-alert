@@ -53,13 +53,29 @@ class DiscordEmbedTest {
     }
 
     @Test
-    fun `대체 글 content 가 있다면 지금의 심각도 표시를 담는다`() {
+    fun `content 는 심각도 표시와 제목 한 줄이고 본문은 임베드에만 있다`() {
         for ((severity, marker) in listOf(Notification.Severity.CRITICAL to "[장애]", Notification.Severity.WARNING to "[경고]", Notification.Severity.INFO to "[알림]")) {
-            val content = sendAndRead(Notification("응답 없음: llm", "status 503", severity)).path("content")
-            if (!content.isMissingNode && !content.isNull && content.asString().isNotEmpty()) {
-                assertTrue(content.asString().contains(marker), "content 에 $marker 가 없다: $content")
-            }
+            val payload = sendAndRead(Notification("응답 없음: llm", "status 503", severity))
+            assertEquals("$marker 응답 없음: llm", payload.path("content").asString(), "content 가 '표시 제목' 한 줄이 아니다")
+            assertTrue(DiscordLook.embedText(payload).contains("status 503"), "본문이 임베드에 없다: $payload")
+            DiscordLook.assertMentionsOff(payload, "discord $severity")
         }
+    }
+
+    @Test
+    fun `제목에 줄바꿈이 있거나 아주 길어도 content 는 한 줄이고 2000자 안이며 본문을 싣지 않는다`() {
+        val multiLine = sendAndRead(Notification("배포 실패\n둘째 줄", "본문표식", Notification.Severity.WARNING))
+        val content = multiLine.path("content").asString()
+        assertTrue(content.startsWith("[경고] 배포 실패"), content)
+        assertFalse(content.contains('\n') || content.contains('\r'), "content 가 한 줄이 아니다: $content")
+        assertFalse(content.contains("본문표식"), "content 에 본문이 실렸다: $content")
+
+        val longTitle = sendAndRead(Notification("긴" + "제".repeat(2500) + "끝", "본문표식", Notification.Severity.WARNING))
+        DiscordLook.assertWithinLimits(longTitle, "discord 2500자 제목")
+        val longContent = longTitle.path("content").asString()
+        assertTrue(longContent.startsWith("[경고] 긴제제"), longContent.take(40))
+        assertTrue(longContent.length <= 2000, "content ${longContent.length}자")
+        assertFalse(longContent.contains("본문표식"))
     }
 
     @Test

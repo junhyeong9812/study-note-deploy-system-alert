@@ -243,6 +243,16 @@ object DiscordLook {
         return HtmlLook.collapse(all.joinToString("\n").replace("\u200B", "").replace(Regex("\\\\(?=[^A-Za-z0-9가-힣\\s])"), ""))
     }
 
+    /**
+     * 임베드의 글만(content 는 빼고) — 본문 · 이름은 여기서 읽는다. 마크다운 무력화의 역슬래시 · 0폭 글자를 걷어 내되
+     * 빈칸 · 줄바꿈은 그대로 둔다(글 사이는 줄바꿈 하나).
+     */
+    fun embedText(payload: JsonNode): String =
+        embeds(payload).flatMap { countedStrings(it) }.joinToString("\n").replace("\u200B", "").replace(Regex("\\\\(?=[^A-Za-z0-9가-힣\\s])"), "")
+
+    /** 웹훅 본문(JSON 글)에서 바로 — 다른 패키지의 기존 테스트가 쓴다 */
+    fun embedText(mapper: ObjectMapper, body: String): String = embedText(mapper.readTree(body))
+
     /** 사람이 보는 칸의 글(무력화 검사 대상 — 걷어 내지 않은 그대로) */
     fun rawTexts(payload: JsonNode): List<String> =
         listOfNotNull(string(payload.path("content"))) + embeds(payload).flatMap { countedStrings(it) }

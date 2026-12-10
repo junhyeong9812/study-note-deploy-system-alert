@@ -12,8 +12,8 @@ import java.time.Duration
 
 /**
  * 불변식 "꾸밈 때문에 알림이 안 나가는 일이 없다" · "비밀값 · 웹훅 주소가 본문 · 로그에 실리지 않는다".
- * 채널이 꾸민 본문을 4xx 로 거절하면 같은 채널에 글자 본문(지금의 content / text 꼴)으로 한 번 다시 보낸다.
- * 5xx · 시간 제한 · 연결 실패에는 다시 보내지 않는다(같은 알림이 두 번 나갈 수 있다).
+ * 채널이 꾸민 본문을 400 으로 거절하면(본문의 꼴이 틀렸다는 답) 같은 채널에 글자 본문(지금의 content / text 꼴)으로 바로 한 번 다시 보낸다.
+ * 401 · 403 · 404 · 429 · 5xx · 시간 제한 · 끊김에는 다시 보내지 않는다(주소 · 권한 · 속도 제한은 글자로 바꿔도 같고, 같은 알림이 두 번 나갈 수 있다).
  */
 @ExtendWith(OutputCaptureExtension::class)
 class PrettyFallbackTest {
@@ -31,10 +31,10 @@ class PrettyFallbackTest {
     private fun isPlainDiscord(payload: JsonNode) = DiscordLook.embeds(payload).isEmpty()
     private fun isPlainSlack(payload: JsonNode) = SlackLook.blocks(payload).isEmpty()
 
-    // ---- 4xx 로 거절 → 글자 본문으로 한 번 다시 → 성공이면 그 채널로 나간 것 ----
+    // ---- 400 으로 거절 → 글자 본문으로 한 번 다시 → 성공이면 그 채널로 나간 것 ----
 
     @Test
-    fun `디스코드가 꾸민 본문을 4xx 로 거절하면 글자 본문으로 한 번 다시 보내고 그것이 되면 성공이다`() {
+    fun `디스코드가 꾸민 본문을 400 으로 거절하면 글자 본문으로 한 번 다시 보내고 그것이 되면 성공이다`() {
         val discord = discordReceiver(400, 204)
         DiscordChannel(discord.url, mapper).send(alarm)                 // 예외 없이 끝나야 한다
         val (pretty, plain) = discord.payloads(mapper).also { assertEquals(2, it.size, "요청 수: ${discord.bodies}") }
@@ -45,7 +45,7 @@ class PrettyFallbackTest {
     }
 
     @Test
-    fun `슬랙이 꾸민 본문을 4xx 로 거절하면 글자 본문으로 한 번 다시 보내고 그것이 되면 성공이다`() {
+    fun `슬랙이 꾸민 본문을 400 으로 거절하면 글자 본문으로 한 번 다시 보내고 그것이 되면 성공이다`() {
         val slack = slackReceiver(400, 200)
         SlackChannel(slack.url, mapper).send(alarm)
         val (pretty, plain) = slack.payloads(mapper).also { assertEquals(2, it.size, "요청 수: ${slack.bodies}") }
@@ -67,7 +67,7 @@ class PrettyFallbackTest {
     }
 
     @Test
-    fun `4xx 거절 뒤 글자 본문도 거절되면 실패로 치고 다음 채널로 넘어간다`() {
+    fun `400 거절 뒤 글자 본문도 거절되면 실패로 치고 다음 채널로 넘어간다`() {
         val discord = discordReceiver(400)                               // 계속 400
         val slack = slackReceiver(200)
         val failure = assertThrows(WebhookFailure::class.java) { DiscordChannel(discord.url, mapper).send(alarm) }
@@ -85,23 +85,48 @@ class PrettyFallbackTest {
     }
 
     @Test
-    fun `슬랙도 4xx 거절 뒤 글자 본문까지 거절되면 실패다`() {
-        val slack = slackReceiver(404)
+    fun `슬랙도 400 거절 뒤 글자 본문까지 거절되면 실패다`() {
+        val slack = slackReceiver(400)
         val failure = assertThrows(WebhookFailure::class.java) { SlackChannel(slack.url, mapper).send(alarm) }
         assertEquals(2, slack.bodies.size)
-        assertEquals("status 404", failure.reason)
+        assertEquals("status 400", failure.reason)
     }
+
+    // ---- 400 밖의 4xx 에는 다시 보내지 않는다(주소 · 권한 · 속도 제한은 글자로 바꿔도 같다) ----
+
+    private fun assertNoResend(status: Int) {
+        val discord = discordReceiver(status, 204)                       // 다시 보내면 성공하게 둔다 — 다시 보냈는지가 드러나게
+        val discordFailure = assertThrows(WebhookFailure::class.java) { DiscordChannel(discord.url, mapper).send(alarm) }
+        assertEquals(1, discord.bodies.size, "discord: $status 에 다시 보냈다")
+        assertEquals("status $status", discordFailure.reason)
+        val slack = slackReceiver(status, 200)
+        val slackFailure = assertThrows(WebhookFailure::class.java) { SlackChannel(slack.url, mapper).send(alarm) }
+        assertEquals(1, slack.bodies.size, "slack: $status 에 다시 보냈다")
+        assertEquals("status $status", slackFailure.reason)
+    }
+
+    @Test
+    fun `401 에는 다시 보내지 않는다 - 요청은 한 번`() = assertNoResend(401)
+
+    @Test
+    fun `403 에는 다시 보내지 않는다 - 요청은 한 번`() = assertNoResend(403)
+
+    @Test
+    fun `404 에는 다시 보내지 않는다 - 요청은 한 번`() = assertNoResend(404)
+
+    @Test
+    fun `429 에는 다시 보내지 않는다 - 속도 제한을 더 건드리지 않게 요청은 한 번`() = assertNoResend(429)
 
     // ---- 5xx · 시간 제한 · 연결 실패에는 다시 보내지 않는다 ----
 
     @Test
     fun `5xx 에는 글자 본문으로 다시 보내지 않는다 - 요청은 한 번`() {
-        val discord = discordReceiver(500)
+        val discord = discordReceiver(500, 204)
         val failure = assertThrows(WebhookFailure::class.java) { DiscordChannel(discord.url, mapper).send(alarm) }
         assertEquals(1, discord.bodies.size, "5xx 에 다시 보냈다")
         assertEquals("status 500", failure.reason)
 
-        val slack = slackReceiver(503)
+        val slack = slackReceiver(503, 200)
         assertThrows(WebhookFailure::class.java) { SlackChannel(slack.url, mapper).send(alarm) }
         assertEquals(1, slack.bodies.size, "5xx 에 다시 보냈다")
     }

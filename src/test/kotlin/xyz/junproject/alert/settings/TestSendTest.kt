@@ -16,6 +16,7 @@ import xyz.junproject.alert.incident.MonitorChange
 import xyz.junproject.alert.monitor.MonitorState
 import xyz.junproject.alert.monitor.MonitorStatus
 import xyz.junproject.alert.notify.DiscordChannel
+import xyz.junproject.alert.notify.DiscordLook
 import xyz.junproject.alert.notify.MailChannel
 import xyz.junproject.alert.notify.NotificationChannel
 import xyz.junproject.alert.notify.SlackChannel
@@ -98,7 +99,9 @@ class TestSendTest {
     fun `시험 알림의 글은 시험임이 분명하고 일으킨 이름과 시각(KST)을 싣는다`() {
         sent(testSend().send("jun-admin"))
         val shownAt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Seoul")).format(now)   // 2026-11-25 10:15:30
-        val discordText = mapper.readTree(discord.bodies.single()).path("content").asString()
+        val discordPayload = mapper.readTree(discord.bodies.single())
+        assertTrue(discordPayload.path("content").asString().contains("시험"), "디스코드 content(표시와 제목)에 '시험'이 없다: $discordPayload")
+        val discordText = DiscordLook.embedText(discordPayload)          // 본문 · 이름은 임베드에서 읽는다
         val slackText = mapper.readTree(slack.bodies.single()).path("text").asString()
         val mailMessage = mail.sent.single()
         for ((channel, text) in listOf("discord" to discordText, "slack" to slackText, "mail" to "${mailMessage.subject}\n${mailMessage.text}")) {

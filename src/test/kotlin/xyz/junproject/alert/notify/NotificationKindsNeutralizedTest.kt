@@ -49,6 +49,12 @@ class NotificationKindsNeutralizedTest {
         ),
     )
 
+    private fun markerOf(notification: Notification) = when (notification.severity) {
+        Notification.Severity.CRITICAL -> "[장애]"
+        Notification.Severity.WARNING -> "[경고]"
+        Notification.Severity.INFO -> "[알림]"
+    }
+
     private fun sendAll(notification: Notification) {
         discord.bodies.clear(); slack.bodies.clear(); mail.mimeMessages.clear(); mail.simpleMessages.clear()
         channels().forEach { it.send(notification) }
@@ -61,6 +67,9 @@ class NotificationKindsNeutralizedTest {
         DiscordLook.assertMentionsOff(discordPayload, "$label/discord")
         assertEquals(emptyList<String>(), DiscordLook.maskedLinks(discordPayload), "$label/discord: 마크다운 링크가 살아 있다")
         val discordVisible = DiscordLook.visibleText(discordPayload)
+        val content = discordPayload.path("content").asString()
+        assertTrue(content.startsWith(markerOf(notification)), "$label/discord: content 가 표시로 시작하지 않는다: $content")
+        assertFalse(content.contains('\n'), "$label/discord: content 가 한 줄이 아니다: $content")
         // 슬랙
         val slackPayload = mapper.readTree(slack.bodies.single())
         SlackLook.assertWithinLimits(slackPayload, "$label/slack")
@@ -68,6 +77,8 @@ class NotificationKindsNeutralizedTest {
             assertEquals(emptyList<String>(), SlackLook.controlLeftovers(text), "$label/slack: 제어 문자가 남았다: $text")
         }
         val slackVisible = SlackLook.visibleBlockText(slackPayload)
+        assertEquals("${markerOf(notification)} ${notification.asText()}", SlackLook.unescape(slackPayload.path("text").asString()),
+            "$label/slack: 대체 text 가 (무력화를 풀면) 지금의 글 전체가 아니다")
         // 메일
         assertEquals(0, mail.simpleMessages.size, "$label/mail: HTML 없이 글자로만 보냈다")
         val read = ReadMail(mail.mimeMessages.single())

@@ -26,14 +26,12 @@ class SlackBlocksTest {
     }
 
     @Test
-    fun `알림은 blocks 와 대체 text 를 함께 싣고 둘 다 제목과 본문을 담는다`() {
+    fun `알림은 blocks 와 대체 text 를 함께 싣고 대체 text 는 지금의 글 전체다`() {
         val payload = sendAndRead(Notification("응답 없음: llm", "status 503", Notification.Severity.CRITICAL))
         SlackLook.assertWithinLimits(payload, "slack")
         val blocksText = SlackLook.visibleBlockText(payload)
         assertTrue(blocksText.contains("응답 없음: llm") && blocksText.contains("status 503"), "블록에 제목 · 본문이 없다: $payload")
-        val fallback = payload.path("text").asString()
-        assertTrue(fallback.contains("[장애]") && fallback.contains("응답 없음: llm") && fallback.contains("status 503"),
-            "대체 text 에 표시 · 제목 · 본문이 없다: $fallback")
+        assertEquals("[장애] 응답 없음: llm\nstatus 503", payload.path("text").asString(), "대체 text 가 지금의 글 전체가 아니다")
     }
 
     @Test
@@ -63,6 +61,8 @@ class SlackBlocksTest {
         for (text in SlackLook.mrkdwnTexts(payload) + payload.path("text").asString()) {
             assertEquals(emptyList<String>(), SlackLook.controlLeftovers(text), "제어 문자가 남았다: $text")
         }
+        assertEquals("[장애] [ci] <!channel> 배포\n실패 <!here> <@U024BE7LH> <!subteam^S1|ops>\n<https://evil.example/a|여기> & 기타\n원인: <b>x</b> > y",
+            SlackLook.unescape(payload.path("text").asString()), "대체 text 가 (무력화를 풀면) 지금의 글 전체가 아니다")
         val visible = SlackLook.visibleBlockText(payload)
         for (piece in listOf("<!channel>", "<!here>", "<@U024BE7LH>", "<https://evil.example/a|여기> & 기타", "<b>x</b> > y")) {
             assertTrue(visible.contains(piece), "무력화된 글자로 남지 않았다(지웠다): '$piece' — $visible")

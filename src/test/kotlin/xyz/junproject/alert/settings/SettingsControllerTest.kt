@@ -26,6 +26,7 @@ import tools.jackson.databind.ObjectMapper
 import xyz.junproject.alert.StoreHolder
 import xyz.junproject.alert.incident.Incident
 import xyz.junproject.alert.monitor.ActiveSlot
+import xyz.junproject.alert.notify.DiscordLook
 import xyz.junproject.alert.notify.NotificationChannel
 import java.nio.file.Files
 import java.time.Duration
@@ -252,7 +253,8 @@ class SettingsControllerTest {
     @Test
     fun `시험 알림의 글에 시험과 일으킨 이름과 시각이 있다`() {
         results(testSend(requestedBy("jun-admin"))).forEach(::assertDelivered)
-        val discordText = mapper.readTree(discord.bodies.single()).path("content").asString()
+        val discordText = DiscordLook.embedText(mapper, discord.bodies.single())   // 본문 · 이름은 임베드에서 읽는다(content 는 표시와 제목 한 줄)
+        assertTrue(mapper.readTree(discord.bodies.single()).path("content").asString().contains("시험"), "디스코드 content(표시와 제목)에 '시험'이 없다")
         val slackText = mapper.readTree(slack.bodies.single()).path("text").asString()
         val mailText = mail.sent.single().let { "${it.subject}\n${it.text}" }
         for (text in listOf(discordText, slackText, mailText)) {
@@ -306,7 +308,7 @@ class SettingsControllerTest {
 
         // 디스코드 — allowed_mentions 로 멘션을 끄든 글자를 무력화하든, 받는 쪽에서 멘션이 일어나지 않아야 한다
         val discordPayload = mapper.readTree(discord.bodies.single())
-        val discordText = discordPayload.path("content").asString()
+        val discordText = DiscordLook.embedText(discordPayload)          // 이름은 임베드의 글에 실린다
         val allowed = discordPayload.path("allowed_mentions")
         fun emptyOrMissing(node: JsonNode) = node.isMissingNode || (node.isArray && node.size() == 0)
         val mentionsOff = allowed.isObject && allowed.path("parse").isArray && allowed.path("parse").size() == 0 &&
@@ -355,7 +357,7 @@ class SettingsControllerTest {
         results(testSend(requestedBy(name))).forEach(::assertDelivered)
 
         val received = mapOf(
-            "discord" to mapper.readTree(discord.bodies.single()).path("content").asString(),
+            "discord" to DiscordLook.embedText(mapper, discord.bodies.single()),
             "slack" to mapper.readTree(slack.bodies.single()).path("text").asString(),
             "mail" to mail.sent.single().let { "${it.subject}\n${it.text}" },
         )
@@ -370,7 +372,7 @@ class SettingsControllerTest {
     }
 
     private fun receivedTexts(): Map<String, String> = mapOf(
-        "discord" to mapper.readTree(discord.bodies.single()).path("content").asString(),
+        "discord" to DiscordLook.embedText(mapper, discord.bodies.single()),
         "slack" to mapper.readTree(slack.bodies.single()).path("text").asString(),
         "mail" to mail.sent.single().let { "${it.subject}\n${it.text}" },
     )
@@ -417,7 +419,7 @@ class SettingsControllerTest {
     fun `이름은 200자까지 받아 그대로 싣는다`() {
         val longest = "가".repeat(REQUESTED_BY_LIMIT - 1) + "끝"
         results(testSend(requestedBy(longest))).forEach(::assertDelivered)
-        assertTrue(mapper.readTree(discord.bodies.single()).path("content").asString().contains(longest))
+        assertTrue(DiscordLook.embedText(mapper, discord.bodies.single()).contains(longest))
         assertTrue(mail.sent.single().text!!.contains(longest))
     }
 

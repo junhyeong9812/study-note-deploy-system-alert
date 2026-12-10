@@ -4,6 +4,11 @@ import com.sun.net.httpserver.HttpServer
 import org.springframework.mail.MailSendException
 import org.springframework.mail.SimpleMailMessage
 import org.springframework.mail.javamail.JavaMailSenderImpl
+import jakarta.mail.internet.InternetAddress
+import jakarta.mail.internet.MimeMessage
+import xyz.junproject.alert.notify.ReadMail
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import tools.jackson.databind.JsonNode
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
@@ -102,15 +107,37 @@ class FakeWebhookReceiver(private val secretPath: String, private val okStatus: 
     override fun close() { release.countDown(); server.stop(0) }
 }
 
-/** 가짜 메일 발신 — 실제 메일 서버에 닿지 않는다. 실패 모드면 호스트 · 계정 · 비밀번호가 든 예외를 던진다(그 문구가 새면 안 된다). */
+/**
+ * 가짜 메일 발신 — 실제 메일 서버에 닿지 않는다. 실패 모드면 호스트 · 계정 · 비밀번호가 든 예외를 던진다(그 문구가 새면 안 된다).
+ * MIME 메일(HTML + 글자)도 실제로 보내지 않고, 받는 쪽이 보는 제목과 글자 본문(text/plain 부분)을 [sent] 에 같은 꼴로 남긴다.
+ */
 class RecordingMailSender : JavaMailSenderImpl() {
     @Volatile var failing = false
     val sent = CopyOnWriteArrayList<SimpleMailMessage>()
 
     override fun send(vararg simpleMessages: SimpleMailMessage) {
+        failIfAsked()
+        sent += simpleMessages
+    }
+
+    override fun send(vararg mimeMessages: MimeMessage) {
+        failIfAsked()
+        for (message in mimeMessages) {
+            // 바이트로 썼다가 다시 읽는다 — 인코딩이 실제로 적용된 뒤의 제목 · 글자 본문을 본다
+            val bytes = ByteArrayOutputStream().also { message.writeTo(it) }.toByteArray()
+            val read = ReadMail(MimeMessage(session, ByteArrayInputStream(bytes)))
+            sent += SimpleMailMessage().apply {
+                from = (read.message.from?.firstOrNull() as? InternetAddress)?.address
+                setTo(*read.message.allRecipients.orEmpty().map { (it as InternetAddress).address }.toTypedArray())
+                subject = read.message.subject
+                text = read.text
+            }
+        }
+    }
+
+    private fun failIfAsked() {
         if (failing) throw MailSendException(
             "Couldn't connect to host ${SettingsMarkers.MAIL_HOST}:2525 as ${SettingsMarkers.MAIL_USERNAME} / ${SettingsMarkers.MAIL_PASSWORD}")
-        sent += simpleMessages
     }
 
     fun reset() { failing = false; sent.clear() }
