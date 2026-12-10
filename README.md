@@ -75,7 +75,7 @@
 - **어디에 · 언제 · 몇 개**: 매일 04:10(KST) 감시를 맡은 자리가 데이터 폴더(`ALERT_DATA_PATH` 의 폴더 — 운영은 `./data`)의 `backup/alert-YYYYMMDD.db`(날짜는 KST)에 사본을 만든다. 그날의 사본과 그보다 앞의 날짜 여섯, 모두 일곱 개를 남긴다. 지우는 것은 `backup/` 바로 안의 `alert-YYYYMMDD.db` 꼴 평범한 파일뿐이다(다른 이름 · 하위 폴더 · 링크는 그대로). 같은 날 다시 돌면 그날의 파일을 갈아 쓴다.
 - 사본은 도는 중의 일관된 모습이다(SQLite `VACUUM INTO` — 커밋된 것만). 임시 이름(`.alert-YYYYMMDD.db.<무작위>.tmp`)에 다 쓰고, 따로 열어 **적용된 판이 한 줄 이상** 읽히는지 본 뒤에 그날의 이름으로 바꾼다 — 반쯤 쓴 파일이나 확인에서 떨어진 사본은 그날의 이름을 얻지 못하고, 같은 날의 앞 사본은 그대로 남는다.
 - 실패는 error 로그 한 줄(실패마다)과 알림 한 건(사건 `backup_failed` — 같은 날은 한 번)으로 드러나고, 감시와 기록은 그대로 돈다. 대기 자리는 하지 않고, 저장소 없이 뜬 자리는 warn 한 줄로 건너뛴다. 로그 · 알림에는 갈래 낱말과 `backup/` 아래의 이름만 실린다(절대 경로 · 예외의 문구 없음).
-- **끄는 법 · 시각 바꾸기**: `.env` 에 `ALERT_BACKUP_CRON=`(빈 값) 또는 `ALERT_BACKUP_CRON=-` 이면 끔, `ALERT_BACKUP_CRON=0 10 4 * * *` 꼴(여섯 칸: 초 분 시 일 월 요일 · KST)이면 그 시각. 다시 띄워야 반영된다. 꼴이 틀린 값(다섯 칸 등)이면 알림 서버는 뜨고 백업만 예약되지 않는다 — error 한 줄과 `schedule_invalid` 알림 한 건(뜰 때 · 감시를 맡은 자리만).
+- **끄는 법 · 시각 바꾸기**: `.env` 에 `ALERT_BACKUP_CRON=`(빈 값) 또는 `ALERT_BACKUP_CRON=-` 이면 끔, `ALERT_BACKUP_CRON=0 10 4 * * *` 꼴(여섯 칸: 초 분 시 일 월 요일 · KST)이면 그 시각. 다시 띄워야 반영된다. 꼴이 틀린 값(다섯 칸 등)이면 알림 서버는 뜨고 백업만 예약되지 않는다 — error 한 줄(뜰 때 · 자리마다)과 `schedule_invalid` 알림 한 건(그 자리가 처음 감시를 맡을 때 · 떠 있는 동안 한 번).
 
 ### 도는지 확인하는 법
 
@@ -92,7 +92,7 @@
 | `copy_unreadable` | 쓴 사본에서 적용된 판이 읽히지 않는다 | 원본에 적용된 판이 있는가(`GET /settings` 의 `revision` · `emergency_reason`) · 원본이 깨지지 않았는가 |
 | `rename_failed` | 다 쓴 사본을 그날의 이름으로 바꾸지 못했다 | 그날의 이름에 폴더 등 다른 것이 있지 않은가 · 권한 |
 | `cleanup_failed` | **사본은 만들었고** 옛 사본을 지우지 못했다 | `backup/` 안 파일의 주인 · 권한 · 사본이 쌓이는 디스크 |
-| `schedule_invalid` | `ALERT_BACKUP_CRON` 의 꼴이 틀려 예약되지 않았다 | `.env` 의 값을 여섯 칸으로 고치고 다시 띄운다 |
+| `schedule_invalid` | `ALERT_BACKUP_CRON` 의 꼴이 틀려 예약되지 않았다(알림은 그 자리가 처음 감시를 맡을 때 한 번 — error 로그는 뜰 때) | `.env` 의 값을 여섯 칸으로 고치고 다시 띄운다 |
 
 - warn `copies named after today`: 오늘보다 앞날인 이름(서버 시계가 앞섰던 흔적 · 손으로 둔 파일 · 날짜로 읽히지 않는 여덟 자리)의 사본이 있다. 일곱에 세지도 지우지도 않는다 — 필요 없으면 손으로 지운다.
 - warn `is a symbolic link`: `backup/` 이 링크다. 사본은 링크 너머에 만들지만 정리하지 않는다(링크 너머의 파일을 지우지 않는다) — 사본이 쌓이므로 링크를 풀거나 손으로 지운다.
@@ -107,7 +107,7 @@
    `sudo mkdir -p data/replaced && sudo mv data/alert.db data/alert.db-wal data/alert.db-shm data/replaced/`(없는 파일은 빼고)
 3. 고른 사본을 복사하고 주인 · 권한을 옮겨 둔 원본과 같게 맞춘다:
    `sudo cp data/backup/alert-YYYYMMDD.db data/alert.db && sudo chown --reference=data/replaced/alert.db data/alert.db && sudo chmod --reference=data/replaced/alert.db data/alert.db`
-4. **1에서 떠 있던 자리만** 다시 띄운다(`docker compose up -d alert-blue` 처럼 — 두 자리를 함께 띄우지 않는다. 자리를 바꾸는 것은 ci-cd 저장소 README 의 "무중단 배포" 절차로). 그 사본에 **적용된 최신 판**의 감시 대상으로 뜨고, 사본 뒤에 생긴 판 · 사건 · 상태는 없다(`GET /settings` 의 `revision` · `GET /monitors` 로 확인).
+4. **1에서 멈춘 그 컨테이너만** 그대로 다시 시작한다(`docker compose start alert-blue` 처럼 — `up -d` 는 `IMAGE_TAG` 없이 부르면 배포된 판이 아닌 이미지로 컨테이너를 다시 만들 수 있다. 두 자리를 함께 띄우지 않는다. 자리를 바꾸는 것은 ci-cd 저장소 README 의 "무중단 배포" 절차로). 그 사본에 **적용된 최신 판**의 감시 대상으로 뜨고, 사본 뒤에 생긴 판 · 사건 · 상태는 없다(`GET /settings` 의 `revision` · `GET /monitors` 로 확인).
 
 ### 디스크와 한계
 
