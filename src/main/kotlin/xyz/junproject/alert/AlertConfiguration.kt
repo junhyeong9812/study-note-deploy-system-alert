@@ -20,6 +20,7 @@ import xyz.junproject.alert.monitor.HttpMonitorProbe
 import xyz.junproject.alert.monitor.HttpServingSlotCheck
 import xyz.junproject.alert.monitor.MonitorRound
 import xyz.junproject.alert.monitor.MonitorTracker
+import xyz.junproject.alert.monitor.ObserveUndeliveredWatch
 import xyz.junproject.alert.notify.DiscordChannel
 import xyz.junproject.alert.notify.FallbackNotifier
 import xyz.junproject.alert.notify.MailChannel
@@ -30,6 +31,7 @@ import xyz.junproject.alert.settings.TestSend
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.time.Duration
 import java.time.ZoneId
 
 /** 조립 — 환경변수에서 연결 정보를 읽어 구성 요소를 엮는다. 채널 주소 같은 비밀값은 로그에 내지 않는다. */
@@ -103,7 +105,21 @@ class AlertConfiguration {
         val names = environment.propertySources.filterIsInstance<EnumerablePropertySource<*>>().flatMap { it.propertyNames.asList() }.toSet()
         val lookup: (String) -> String? = { name -> environment.getProperty(name) }
         return MonitorRevisions(storeHolder.store, MonitorRevisions.addressVariablesOf(names, lookup),
-            { monitorsFile.getContentAsString(StandardCharsets.UTF_8) }, lookup, notifier, objectMapper)
+            { monitorsFile.getContentAsString(StandardCharsets.UTF_8) }, lookup, notifier, objectMapper,
+            builtInWatchNames = listOfNotNull(observeUndeliveredWatch(environment)?.name))
+    }
+
+    /** 관측 서버의 미발송 감시 — 기존 `observe` 감시의 주소 설정(`MONITOR_OBSERVE_URL`)이 http(s) 주소일 때만 */
+    private fun observeUndeliveredWatch(environment: ConfigurableEnvironment) =
+        ObserveUndeliveredWatch.definitionFor(environment.getProperty(ObserveUndeliveredWatch.ADDRESS_VARIABLE))
+
+    /** 미발송 감시의 기준(초) — 양의 정수가 아니면 기본값으로 뜨고 error 한 줄(설정의 오타가 감시 전체를 멈추지 않게) */
+    private fun undeliveredThreshold(value: String): Duration {
+        val seconds = value.trim().toLongOrNull()?.takeIf { it > 0 }
+        if (seconds != null) return Duration.ofSeconds(seconds)
+        log.error("alert:alert:ALERT_OBSERVE_UNDELIVERED_SECONDS is not a positive whole number — using {} seconds",
+            ObserveUndeliveredWatch.DEFAULT_THRESHOLD.seconds)
+        return ObserveUndeliveredWatch.DEFAULT_THRESHOLD
     }
 
     @Bean
@@ -113,13 +129,19 @@ class AlertConfiguration {
         storeHolder: StoreHolder,
         activeSlot: ActiveSlot,
         revisions: MonitorRevisions,
+        environment: ConfigurableEnvironment,
+        @Value("\${alert.observe-undelivered-seconds:600}") undeliveredSeconds: String,
     ): MonitorRound {
         // 판으로 뜨면 파일을 읽지 않는다. 파일로 떠야 하는데 형식이 틀리거나 가리킨 설정이 없으면 여기서 예외 → 기동 실패(조용히 대상을 빼지 않는다)
         val monitorSet = revisions.startingSet()
         log.info("alert:alert:watching {} monitors (revision {}): {}", monitorSet.definitions.size, monitorSet.revision ?: "file",
             monitorSet.definitions.joinToString(", ") { it.name })
-        return MonitorRound(monitorSet.definitions, HttpMonitorProbe(objectMapper), MonitorTracker(), notifier, storeHolder.store,
-            activeSlot = activeSlot, monitorSet = monitorSet, monitorSetSource = revisions)
+        val threshold = undeliveredThreshold(undeliveredSeconds)
+        val builtInWatches = listOfNotNull(observeUndeliveredWatch(environment))
+        if (builtInWatches.isEmpty()) log.warn("alert:alert:{} not set — observe undelivered alerts are not watched", ObserveUndeliveredWatch.ADDRESS_VARIABLE)
+        else log.info("alert:alert:watching observe undelivered alerts — problem after {} seconds", threshold.seconds)
+        return MonitorRound(monitorSet.definitions, HttpMonitorProbe(objectMapper, undeliveredThreshold = threshold), MonitorTracker(), notifier,
+            storeHolder.store, activeSlot = activeSlot, monitorSet = monitorSet, monitorSetSource = revisions, builtInWatches = builtInWatches)
     }
 
     /** `alert.db` 의 하루 백업 — 데이터 폴더(`alert.data-path` 의 부모) 아래 `backup/` 에 */

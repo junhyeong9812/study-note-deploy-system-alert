@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
  * 대상 하나가 느려도 다른 대상의 확인을 기다리게 하지 않고, 발송이 느려도 다음 바퀴를 붙잡지 않는다(발송은 발송기의 스레드가 한다).
  * 활성 자리일 때만 돈다([ActiveSlot]).
  * 감시 목록은 도는 판([MonitorSet])에서 읽는다 — 바퀴를 시작할 때 [monitorSetSource] 가 정한 판으로 갈아 끼운다.
+ * [builtInWatches] 는 판에 들지 않고 알림 서버가 스스로 더하는 감시다([ObserveUndeliveredWatch]) — 판의 대상과 같은 바퀴 · 상태 · 알림의 흐름을 탄다.
  */
 class MonitorRound(
     definitions: List<MonitorDefinition>,
@@ -28,6 +29,7 @@ class MonitorRound(
     private val activeSlot: ActiveSlot = ActiveSlot.always(),
     monitorSet: MonitorSet = MonitorSet(definitions),
     private val monitorSetSource: MonitorSetSource? = null,
+    private val builtInWatches: List<MonitorDefinition> = emptyList(),
     private val clock: () -> Instant = Instant::now,   // 끝에 둔다 — 기존 호출이 시계를 끝의 람다로 준다
 ) {
     /** 도는 판 — 바꾸는 것은 바퀴 스레드뿐이고 읽는 쪽(HTTP · 요약)은 한 번 읽어 쓴다 */
@@ -36,8 +38,18 @@ class MonitorRound(
 
     val definitions: List<MonitorDefinition> get() = monitorSet.definitions
 
+    /** 실제로 확인하는 목록 — 도는 판의 대상 + 스스로 더하는 감시(판에 같은 이름이 있으면 판의 것) */
+    private val watched: List<MonitorDefinition> get() = watchedIn(monitorSet)
+
+    private fun watchedIn(set: MonitorSet): List<MonitorDefinition> {
+        val names = set.definitions.map { it.name }.toSet()
+        return set.definitions + builtInWatches.filter { it.name !in names }
+    }
+
     private val log = LoggerFactory.getLogger("alert")
     private val states = ConcurrentHashMap<String, MonitorState>()
+    /** 마지막 바퀴에 판정하지 못한 감시와 그 까닭 — 보이는 상태에만 쓴다(메모리에만 · 저장하는 상태와 판정은 그대로) */
+    private val notJudged = ConcurrentHashMap<String, String>()
     private var holding = false            // 지금 감시를 맡고 있는가(대기 → 활성으로 바뀐 바퀴에 이어받기를 한다)
     private var tookOverAt: Instant? = null          // 이 시각까지의 미발송 기록은 앞 자리(또는 재시작 전)의 것 — 되살릴 대상
     private var restoreFinished = true
@@ -50,7 +62,15 @@ class MonitorRound(
     /** 배포의 정리 알림 — 대기로 내려간다(프록시가 여전히 이 자리로 보내면 다음 바퀴에 다시 맡는다). */
     fun standDown() = activeSlot.standDown()
 
-    fun snapshot(): Map<String, MonitorState> = definitions.associate { it.name to (states[it.name] ?: MonitorState()) }
+    /**
+     * 보이는 상태(감시 목록 · 하루 요약). 마지막 바퀴에 판정하지 못한 감시는 DOWN 이 아니면 UNKNOWN 과 그 까닭으로 보인다 —
+     * 판정하지 못하는 동안 앞의 UP 이 정상으로 남아 보이지 않게. DOWN 은 풀렸다고 볼 근거가 없어 그대로 둔다.
+     */
+    fun snapshot(): Map<String, MonitorState> = watched.associate { definition ->
+        val state = states[definition.name] ?: MonitorState()
+        val reason = notJudged[definition.name]
+        definition.name to if (reason != null && state.status != MonitorStatus.DOWN) state.copy(status = MonitorStatus.UNKNOWN, lastReason = reason) else state
+    }
 
     fun run() {
         if (!activeSlot.refresh()) {
@@ -67,14 +87,15 @@ class MonitorRound(
         monitorSetSource?.let { source -> switchTo(source.next(monitorSet)) }
         if (!holding) takeOver(now)
         restoreUndelivered(now)
-        val definitions = monitorSet.definitions
+        val definitions = watched
         val results = probeAll(definitions)
         if (!activeSlot.active) return   // 확인하는 사이 정리 알림을 받았다 — 이 결과로는 알리지 않는다
         val transitions = mutableListOf<MonitorTransition>()
         for (definition in definitions) {
-            val result = results[definition.name] ?: ProbeResult.failed("${roundBudget.seconds}초 안에 확인을 끝내지 못했다")
+            val result = results[definition.name] ?: unanswered(definition, "${roundBudget.seconds}초 안에 확인을 끝내지 못했다")
             val (next, transition) = tracker.advance(definition.name, states[definition.name] ?: MonitorState(), result, now)
             states[definition.name] = next
+            if (result.judged) notJudged.remove(definition.name) else notJudged[definition.name] = result.reason
             runCatching { store?.saveState(definition.name, next, now) }
                 .onFailure { log.warn("alert:alert:state not recorded for {}: {}", definition.name, it.message) }
             transition?.let(transitions::add)
@@ -95,9 +116,9 @@ class MonitorRound(
         if (next == previous) return
         monitorSet = next
         if (next.definitions == previous.definitions || !holding) return
-        val names = next.definitions.map { it.name }.toSet()
+        val names = watchedIn(next).map { it.name }.toSet()
         states.keys.retainAll(names)
-        val added = names - previous.definitions.map { it.name }.toSet()
+        val added = names - watchedIn(previous).map { it.name }.toSet()
         if (added.isEmpty()) return
         runCatching { store?.loadDownStates() }
             .onFailure { log.warn("alert:alert:states of added monitors not loaded: {}", it.message) }
@@ -111,10 +132,11 @@ class MonitorRound(
     private fun takeOver(now: Instant) {
         holding = true
         states.clear()
+        notJudged.clear()
         runCatching { store?.loadDownStates() }
             .onFailure { log.warn("alert:alert:previous states not loaded: {}", it.message) }
-            .getOrNull()?.forEach { (name, state) -> if (definitions.any { it.name == name }) states[name] = state }
-        log.info("alert:alert:taking over monitoring — {} monitors, {} already down", definitions.size, states.size)
+            .getOrNull()?.forEach { (name, state) -> if (watched.any { it.name == name }) states[name] = state }
+        log.info("alert:alert:taking over monitoring — {} monitors, {} already down", watched.size, states.size)
         tookOverAt = now
         restoreFinished = store == null
         restoredIds.clear()
@@ -147,7 +169,7 @@ class MonitorRound(
         try {
             definitions.forEach { definition ->
                 // 예외의 문구는 싣지 않는다 — 풀어 쓴 주소가 들어 있을 수 있다
-                executor.submit { results[definition.name] = runCatching { probe.check(definition) }.getOrElse { ProbeResult.failed("failed") } }
+                executor.submit { results[definition.name] = runCatching { probe.check(definition) }.getOrElse { unanswered(definition, "failed") } }
             }
             executor.shutdown()
             executor.awaitTermination(roundBudget.toMillis(), TimeUnit.MILLISECONDS)
@@ -170,9 +192,15 @@ class MonitorRound(
         }
     }
 
-    /** 같은 바퀴에 DOWN 이 된 대상은 한 알림으로 묶는다(서버 한 대가 꺼졌을 때 알림이 쏟아지지 않게). */
+    /**
+     * 같은 바퀴에 DOWN 이 된 대상은 한 알림으로 묶는다(서버 한 대가 꺼졌을 때 알림이 쏟아지지 않게).
+     * 관측 서버의 미발송 감시는 묶지 않고 제 글로 따로 알린다(응답이 없는 것이 아니다) — 사건의 종류 · key(감시 이름)는 다른 감시와 같은 꼴.
+     */
     private fun announce(transitions: List<MonitorTransition>, now: Instant) {
-        val wentDown = transitions.filterIsInstance<MonitorTransition.WentDown>()
+        val undeliveredWatches = watched.filter { it.expect == MonitorDefinition.Expectation.UNDELIVERED_ALERTS }.map { it.name }.toSet()
+        val (ownWording, plain) = transitions.partition { it.monitor in undeliveredWatches }
+        announceUndelivered(ownWording, now)
+        val wentDown = plain.filterIsInstance<MonitorTransition.WentDown>()
         if (wentDown.size > 1) {
             val body = wentDown.joinToString("\n") { "- ${it.monitor}: ${it.reason}" }
             send("monitor_down", wentDown.joinToString(",") { it.monitor },
@@ -181,13 +209,25 @@ class MonitorRound(
             send("monitor_down", it.monitor,
                 Notification("응답 없음: ${it.monitor}", it.reason, severityOf("monitor_down")), now)
         }
-        transitions.filterIsInstance<MonitorTransition.Recovered>().forEach {
+        plain.filterIsInstance<MonitorTransition.Recovered>().forEach {
             send("monitor_up", it.monitor,
                 Notification("복구: ${it.monitor}", "끊긴 시간 ${readable(it.downFor)}", severityOf("monitor_up")), now)
         }
-        transitions.filterIsInstance<MonitorTransition.StillDown>().forEach {
+        plain.filterIsInstance<MonitorTransition.StillDown>().forEach {
             send("monitor_still_down", it.monitor,
                 Notification("아직 응답 없음: ${it.monitor} (${readable(it.downFor)}째)", it.reason, severityOf("monitor_still_down")), now)
+        }
+    }
+
+    private fun announceUndelivered(transitions: List<MonitorTransition>, now: Instant) {
+        for (transition in transitions) when (transition) {
+            is MonitorTransition.WentDown -> send("monitor_down", transition.monitor, Notification(ObserveUndeliveredWatch.downTitle(),
+                ObserveUndeliveredWatch.body(transition.reason), severityOf("monitor_down")), now)
+            is MonitorTransition.StillDown -> send("monitor_still_down", transition.monitor,
+                Notification(ObserveUndeliveredWatch.stillDownTitle(transition.downFor), ObserveUndeliveredWatch.body(transition.reason),
+                    severityOf("monitor_still_down")), now)
+            is MonitorTransition.Recovered -> send("monitor_up", transition.monitor, Notification(ObserveUndeliveredWatch.recoveredTitle(),
+                "끊긴 시간 ${readable(transition.downFor)}", severityOf("monitor_up")), now)
         }
     }
 

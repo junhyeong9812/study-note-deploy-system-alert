@@ -23,10 +23,19 @@ fun interface MonitorProbe {
  */
 private val OUTSIDE_MONITORS = setOf("claude-runner", "practice-runner")
 
+/**
+ * 답을 얻지 못한 대상의 결과 — 실패로 센다. 다만 본문으로 판정하는 감시([MonitorDefinition.Expectation.UNDELIVERED_ALERTS])는
+ * 판정하지 않는다(대상이 죽은 것은 그 대상의 상태 감시가 알린다 — 같은 일로 알림이 둘 나가지 않게).
+ */
+fun unanswered(definition: MonitorDefinition, reason: String): ProbeResult =
+    if (definition.expect == MonitorDefinition.Expectation.UNDELIVERED_ALERTS) ProbeResult.notJudged(reason) else ProbeResult.failed(reason)
+
 /** HTTP 로 확인한다 — 시간 제한을 넘기면 실패. 어떤 예외도 밖으로 내보내지 않고 실패 결과로 돌려준다. */
 class HttpMonitorProbe(
     private val objectMapper: ObjectMapper,
     private val timeout: Duration = Duration.ofSeconds(5),
+    /** 관측 서버의 미발송 감시의 기준 — 가장 오래된 미발송이 이만큼 묵으면 실패 */
+    private val undeliveredThreshold: Duration = ObserveUndeliveredWatch.DEFAULT_THRESHOLD,
 ) : MonitorProbe {
     private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build()
 
@@ -39,20 +48,26 @@ class HttpMonitorProbe(
         val response = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
             .get(timeout.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS)
         when {
-            response.statusCode() != 200 -> ProbeResult.failed("status ${response.statusCode()}${describe(response.body())}")
+            response.statusCode() != 200 -> unanswered(definition, "status ${response.statusCode()}${describe(response.body())}")
             definition.expect == MonitorDefinition.Expectation.COMPONENTS -> componentsResult(response.body())
+            definition.expect == MonitorDefinition.Expectation.UNDELIVERED_ALERTS -> undeliveredResult(response.body())
             else -> ProbeResult.HEALTHY
         }
     } catch (error: java.util.concurrent.TimeoutException) {
-        ProbeResult.failed(timedOut())
+        unanswered(definition, timedOut())
     } catch (error: Exception) {
         // 예외의 문구는 싣지 않는다 — 주소를 읽지 못한 예외 · 연결 실패의 문구에는 풀어 쓴 주소(IP · 포트)가 든다
-        ProbeResult.failed(when ((error as? java.util.concurrent.ExecutionException)?.cause ?: error) {
+        unanswered(definition, when ((error as? java.util.concurrent.ExecutionException)?.cause ?: error) {
             is HttpConnectTimeoutException, is ConnectException, is UnknownHostException, is UnresolvedAddressException -> "unreachable"
             is HttpTimeoutException -> timedOut()
             else -> "failed"
         })
     }
+
+    /** 관측 서버의 `/health` 본문 — JSON 으로 읽지 못하면 판정하지 않는다 */
+    private fun undeliveredResult(body: String): ProbeResult = try {
+        ObserveUndeliveredWatch.judge(objectMapper.readTree(body), undeliveredThreshold)
+    } catch (_: Exception) { ProbeResult.notJudged("본문을 JSON 으로 읽을 수 없다") }
 
     private fun timedOut() = "${timeout.seconds}초 안에 응답이 끝나지 않았다"
 

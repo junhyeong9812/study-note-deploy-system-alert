@@ -6,10 +6,13 @@ import org.yaml.snakeyaml.Yaml
 data class MonitorDefinition(
     val name: String,
     val url: String,
-    /** status: 200이면 정상 / components: 200이고 본문의 components 가 전부 UP 이어야 정상 */
+    /**
+     * status: 200이면 정상 / components: 200이고 본문의 components 가 전부 UP 이어야 정상 /
+     * undelivered_alerts: 관측 서버의 가장 오래된 미발송의 나이로 판정([ObserveUndeliveredWatch] — 감시 파일 · 판에서는 고를 수 없다)
+     */
     val expect: Expectation = Expectation.STATUS,
 ) {
-    enum class Expectation { STATUS, COMPONENTS }
+    enum class Expectation { STATUS, COMPONENTS, UNDELIVERED_ALERTS }
 }
 
 /**
