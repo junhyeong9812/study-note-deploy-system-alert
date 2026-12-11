@@ -11,7 +11,8 @@ import java.time.Duration
  * 그 설정이 없으면 이 감시도 없다(새 필수 설정이 아니다). 바퀴 · 연속 실패 · 복구의 흐름은 다른 감시와 같다.
  *
  * 판정(`metrics.oldest_undelivered_alert_age_seconds` — 관측 서버가 센 초):
- * - 기준 이상이면 실패 · 기준 미만이거나 0 이면 정상
+ * - 기준 이상이면 실패 · 기준 미만이거나 0 이면 정상 · `metrics.undelivered_alerts`(미발송 건수)가 0 이면 나이와 상관없이 정상
+ *   (건수를 읽지 못하면 나이로 판정한다)
  * - 판정하지 않음: 닿지 못함 · 200 이 아님 · 본문이 JSON 이 아님 · 칸이 없음(옛 관측 서버) · 수가 아님 · 음수(관측 서버가 읽지 못함) —
  *   관측 서버가 죽은 것은 `observe` 감시가 알리고, 배포 순서의 사이(알림 서버만 새 판)에 거짓 알림을 내지 않는다
  */
@@ -39,8 +40,10 @@ object ObserveUndeliveredWatch {
         if (!ageNode.isNumber) return ProbeResult.notJudged("oldest_undelivered_alert_age_seconds 가 수가 아니다")
         val age = ageNode.asLong()
         if (age < 0) return ProbeResult.notJudged("관측 서버가 미발송의 나이를 읽지 못했다")
-        if (age < threshold.seconds) return ProbeResult.HEALTHY
-        val count = metrics.path("undelivered_alerts").takeIf { it.isNumber && it.asLong() >= 0 }?.let { "${it.asLong()}건" } ?: "알 수 없음"
+        val countNode = metrics.path("undelivered_alerts")
+        // 건수가 0 이면 나이와 상관없이 정상 — 건수를 읽지 못하면 나이로 판정한다
+        if (age < threshold.seconds || (countNode.isIntegralNumber && countNode.asLong() == 0L)) return ProbeResult.HEALTHY
+        val count = countNode.takeIf { it.isNumber && it.asLong() >= 0 }?.let { "${it.asLong()}건" } ?: "알 수 없음"
         val parts = mutableListOf("미발송: $count", "가장 오래된 것: ${readable(Duration.ofSeconds(age))} 전")
         val failure = metrics.path("last_dispatch_failure").takeIf { it.isString }?.asString()
             ?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }

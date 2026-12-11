@@ -54,10 +54,25 @@ class ObserveUndeliveredWatchTest {
     }
 
     @Test
-    fun `나이가 음수면 문제로 판정하지 않는다`() {
+    fun `나이가 음수면 판정하지 않는다`() {
         for (age in listOf(-1, -600, -100_000)) {
             val result = judge(age)
-            assertFalse(result.isProblem(), "음수 나이(age=$age)를 문제로 봤다: $result")
+            assertFalse(result.judged, "음수 나이(age=$age)를 판정했다(정상이나 문제로 읽었다): $result")
+        }
+    }
+
+    @Test
+    fun `미발송 건수가 0 이면 나이가 기준을 넘어도 정상이다`() {
+        for (age in listOf(600, 7_200)) {
+            assertEquals(ProbeResult.HEALTHY, judge(age, count = 0), "건수 0 · age=$age 를 문제로 봤다")
+        }
+    }
+
+    @Test
+    fun `미발송 건수를 읽지 못하면 나이로 판정한다`() {
+        for (count in listOf<Any?>(MISSING, null, "0", -1, 0.5)) {
+            assertTrue(judge(600, count = count).isProblem(), "count=$count 일 때 600초를 문제로 보지 않았다")
+            assertEquals(ProbeResult.HEALTHY, judge(599, count = count), "count=$count 일 때 599초")
         }
     }
 

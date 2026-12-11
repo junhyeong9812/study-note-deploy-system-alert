@@ -3,7 +3,10 @@ package xyz.junproject.alert.monitor
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.extension.ExtendWith
 import org.junit.jupiter.api.io.TempDir
+import org.springframework.boot.test.system.CapturedOutput
+import org.springframework.boot.test.system.OutputCaptureExtension
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.jdbc.datasource.SingleConnectionDataSource
 import tools.jackson.databind.ObjectMapper
@@ -21,6 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 명세 alert-path-watch 2절 [alert] — 감시 바퀴의 흐름(가짜 시계 · 진짜 HTTP 확인 · 가짜 관측 서버 · 가짜 알림 받는 쪽).
  * 기존 `observe` 감시(관측 서버의 /health 가 200 인가)와 새 미발송 감시가 같은 관측 서버를 함께 본다.
  */
+@ExtendWith(OutputCaptureExtension::class)
 class ObserveUndeliveredRoundTest {
     private class Inbox : NotificationChannel {
         override val name = "discord"
@@ -347,5 +351,80 @@ class ObserveUndeliveredRoundTest {
         val round = round()
         assertEquals(listOf("observe"), round.definitions.map { it.name }, "판의 목록에 새 감시가 섞였다")
         assertEquals(setOf("observe", ObserveUndeliveredWatch.NAME), round.snapshot().keys)
+    }
+
+    // 판(설정 화면의 감시 목록)에 이 감시와 같은 이름의 대상이 있을 때 — 스스로 더하는 감시가 이기고 판의 그 대상은 확인하지 않는다
+
+    private val overlapLog = "monitor set has targets named like built-in watches (observe-undelivered)"
+    private fun closedBase() = "http://127.0.0.1:${ServerSocket(0).use { it.localPort }}"
+    private fun overlappingTarget() = MonitorDefinition(ObserveUndeliveredWatch.NAME, "${closedBase()}/health")
+
+    /** 판을 바퀴 사이에 바꿀 수 있는 바퀴 — [board] 가 다음 바퀴의 판 */
+    private class Board(var set: MonitorSet) : MonitorSetSource {
+        override fun next(current: MonitorSet) = set
+    }
+
+    private fun roundOn(board: Board, store: IncidentStore? = null) =
+        MonitorRound(board.set.definitions, HttpMonitorProbe(ObjectMapper(), Duration.ofMillis(500)), MonitorTracker(), notifier, store,
+            Duration.ofSeconds(3), ActiveSlot.always(), monitorSet = board.set, monitorSetSource = board,
+            builtInWatches = listOf(ObserveUndeliveredWatch.definitionFor(observe.base)!!), clock = { now })
+
+    private fun overlapErrors(output: CapturedOutput) = output.all.lines().filter { it.contains(overlapLog) }
+
+    @Test
+    fun `판에 같은 이름의 대상이 있어도 미발송 감시는 돈다`() {
+        val round = roundOn(Board(MonitorSet(listOf(overlappingTarget()), revision = 1)))
+        observe.answer(900)
+        round.runTimes(3)
+        assertEquals(listOf(watchTitle), titles(), "판의 같은 이름 대상(닫힌 포트)을 확인했거나 이 감시가 돌지 않았다")
+        assertTrue(titles().none { it.contains("응답 없음: ${ObserveUndeliveredWatch.NAME}") }, "${titles()}")
+        assertEquals(3, observe.paths.count { it == "/health" }, "가짜 관측 서버가 이 감시의 /health 요청을 받지 않았다: ${observe.paths}")
+        val shown = round.watchState()
+        assertEquals(MonitorStatus.DOWN, shown.status)
+        assertTrue(shown.lastReason.contains("3건"), "보이는 이유가 이 감시의 것이 아니다: ${shown.lastReason}")
+        assertEquals(1, round.snapshot().keys.count { it == ObserveUndeliveredWatch.NAME })
+    }
+
+    @Test
+    fun `이름이 겹친 판이 빠져도 거짓 해소가 나가지 않는다`(@TempDir directory: Path) {
+        val store = store(directory)
+        val board = Board(MonitorSet(listOf(MonitorDefinition("observe", "${observe.base}/health"), overlappingTarget()), revision = 1))
+        val round = roundOn(board, store)
+        observe.answer(0, count = 0)
+        round.runTimes(4)                                       // 판의 같은 이름 대상(닫힌 포트)을 확인했다면 여기서 DOWN
+
+        board.set = MonitorSet(listOf(MonitorDefinition("observe", "${observe.base}/health")), revision = 2)
+        round.runTimes(3)
+        assertTrue(recoveredTitle !in titles(), "판에서 빠진 대상의 DOWN 을 이어받아 해소를 알렸다: ${titles()}")
+        assertEquals(emptyList<String>(), titles(), "판의 같은 이름 대상을 확인했다")
+        assertTrue(store.loadDownStates().keys.none { it == ObserveUndeliveredWatch.NAME }, "이 이름으로 DOWN 이 기록됐다")
+        assertEquals(MonitorStatus.UP, round.watchState().status)
+
+        val restarted = roundOn(board, store)                  // 다시 떠도 이어받을 DOWN 이 없다
+        restarted.runTimes(2)
+        assertEquals(emptyList<String>(), titles())
+    }
+
+    @Test
+    fun `판의 대상과 이름이 겹치면 error 로그를 한 줄 남긴다`(output: CapturedOutput) {
+        val plain = MonitorSet(listOf(MonitorDefinition("observe", "${observe.base}/health")), revision = 1)
+        val board = Board(plain)
+        val round = roundOn(board)
+        observe.answer(0, count = 0)
+        round.runTimes(2)
+        assertEquals(emptyList<String>(), overlapErrors(output), "겹치지 않는데 남겼다")
+
+        board.set = MonitorSet(plain.definitions + overlappingTarget(), revision = 2)   // 판이 바뀌어 겹침이 생긴다
+        round.runTimes(3)
+        val afterChange = overlapErrors(output)
+        assertEquals(1, afterChange.size, "겹침이 생긴 때 한 줄이어야 한다(바퀴마다 찍지 않는다): $afterChange")
+        assertTrue(afterChange.single().contains("ERROR"), "error 가 아니다: ${afterChange.single()}")
+
+        board.set = MonitorSet(board.set.definitions + MonitorDefinition("extra", "${observe.base}/health"), revision = 3)   // 판은 바뀌어도 겹침은 그대로
+        round.runTimes(2)
+        assertEquals(1, overlapErrors(output).size, "겹침이 그대로인 판의 변경에 또 남겼다")
+
+        roundOn(board)                                          // 겹친 판으로 뜬다
+        assertEquals(2, overlapErrors(output).size, "뜰 때 남기지 않았다")
     }
 }

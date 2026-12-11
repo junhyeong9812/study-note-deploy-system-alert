@@ -38,15 +38,34 @@ class MonitorRound(
 
     val definitions: List<MonitorDefinition> get() = monitorSet.definitions
 
-    /** 실제로 확인하는 목록 — 도는 판의 대상 + 스스로 더하는 감시(판에 같은 이름이 있으면 판의 것) */
+    /**
+     * 실제로 확인하는 목록 — 도는 판의 대상 + 스스로 더하는 감시.
+     * 판에 같은 이름이 있으면 스스로 더하는 감시가 이긴다(판의 그 대상은 확인하지 않는다 — 상태도 만들지 않아 그 DOWN 을 이 감시가 잇는 일이 없다).
+     */
     private val watched: List<MonitorDefinition> get() = watchedIn(monitorSet)
 
     private fun watchedIn(set: MonitorSet): List<MonitorDefinition> {
-        val names = set.definitions.map { it.name }.toSet()
-        return set.definitions + builtInWatches.filter { it.name !in names }
+        val builtInNames = builtInWatches.map { it.name }.toSet()
+        return set.definitions.filter { it.name !in builtInNames } + builtInWatches
+    }
+
+    /** 판의 대상 가운데 스스로 더하는 감시와 이름이 같은 것 */
+    private fun overlapIn(set: MonitorSet): Set<String> {
+        val builtInNames = builtInWatches.map { it.name }.toSet()
+        return set.definitions.map { it.name }.filter { it in builtInNames }.toSet()
+    }
+
+    /** 겹침이 생길 때만 error 한 줄(뜰 때 · 판이 바뀌어 새로 겹칠 때) — 바퀴마다 찍지 않는다 */
+    private fun reportOverlap(previous: MonitorSet?, next: MonitorSet) {
+        val overlap = overlapIn(next)
+        if (overlap.isEmpty() || (previous != null && overlapIn(previous) == overlap)) return
+        log.error("alert:alert:monitor set has targets named like built-in watches ({}) — the built-in watch is used and those targets are not checked",
+            overlap.joinToString(", "))
     }
 
     private val log = LoggerFactory.getLogger("alert")
+
+    init { reportOverlap(null, monitorSet) }
     private val states = ConcurrentHashMap<String, MonitorState>()
     /** 마지막 바퀴에 판정하지 못한 감시와 그 까닭 — 보이는 상태에만 쓴다(메모리에만 · 저장하는 상태와 판정은 그대로) */
     private val notJudged = ConcurrentHashMap<String, String>()
@@ -115,6 +134,7 @@ class MonitorRound(
         val previous = monitorSet
         if (next == previous) return
         monitorSet = next
+        reportOverlap(previous, next)
         if (next.definitions == previous.definitions || !holding) return
         val names = watchedIn(next).map { it.name }.toSet()
         states.keys.retainAll(names)
