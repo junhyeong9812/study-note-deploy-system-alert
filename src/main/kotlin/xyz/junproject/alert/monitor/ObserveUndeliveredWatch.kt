@@ -45,8 +45,10 @@ object ObserveUndeliveredWatch {
         if (age < threshold.seconds || (countNode.isIntegralNumber && countNode.asLong() == 0L)) return ProbeResult.HEALTHY
         val count = countNode.takeIf { it.isNumber && it.asLong() >= 0 }?.let { "${it.asLong()}건" } ?: "알 수 없음"
         val parts = mutableListOf("미발송: $count", "가장 오래된 것: ${readable(Duration.ofSeconds(age))} 전")
-        val failure = metrics.path("last_dispatch_failure").takeIf { it.isString }?.asString()
-            ?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }
+        // 마지막 실패: 가장 오래된 미발송 줄의 실패 까닭을 먼저, 비었거나 없으면(옛 관측 서버) 보내기 바퀴의 실패 — 판정에는 쓰지 않는다
+        val failure = sequenceOf("oldest_undelivered_alert_last_failure", "last_dispatch_failure")
+            .mapNotNull { field -> metrics.path(field).takeIf { it.isString }?.asString()?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() } }
+            .firstOrNull()
         if (failure != null) parts += "마지막 실패: ${if (failure.length > FAILURE_LIMIT) failure.take(FAILURE_LIMIT) + "…" else failure}"
         return ProbeResult.failed(parts.joinToString(SEPARATOR))
     }
