@@ -40,24 +40,28 @@ class FakeObserveHealth : AutoCloseable {
     val base: String get() = "http://127.0.0.1:${server.address.port}"
 
     /** 가장 오래된 미발송이 [age] 초인 새 관측 서버의 본문으로 답한다 */
-    fun answer(age: Any?, count: Any? = 3, failure: Any? = MISSING) {
+    fun answer(age: Any?, count: Any? = 3, failure: Any? = MISSING, oldestFailure: Any? = MISSING) {
         status = 200
-        body = healthBody(age, count, failure)
+        body = healthBody(age, count, failure, oldestFailure)
     }
 
     override fun close() { release.countDown(); server.stop(0) }
 
     companion object {
         /** 칸 자체를 넣지 않는다(옛 관측 서버) */
-        val MISSING = Any()
+        val MISSING: Any = object { override fun toString() = "(칸 없음)" }
         private val mapper = ObjectMapper()
 
-        /** 관측 서버의 `/health` 본문 — 기존 칸(status · undelivered_alerts · rejected_alerts · last_dispatch_failure) + 새 칸 */
-        fun healthBody(age: Any? = MISSING, count: Any? = 0, failure: Any? = MISSING): String {
+        /**
+         * 관측 서버의 `/health` 본문 — 기존 칸(status · undelivered_alerts · rejected_alerts · last_dispatch_failure) + 새 칸
+         * (나이 · [oldestFailure] = 가장 오래된 미발송 줄의 마지막 실패 까닭 `oldest_undelivered_alert_last_failure`)
+         */
+        fun healthBody(age: Any? = MISSING, count: Any? = 0, failure: Any? = MISSING, oldestFailure: Any? = MISSING): String {
             val metrics = linkedMapOf<String, Any?>("status" to "ok", "rejected_alerts" to 0)
             if (count !== MISSING) metrics["undelivered_alerts"] = count
             if (failure !== MISSING) metrics["last_dispatch_failure"] = failure
             if (age !== MISSING) metrics["oldest_undelivered_alert_age_seconds"] = age
+            if (oldestFailure !== MISSING) metrics["oldest_undelivered_alert_last_failure"] = oldestFailure
             return mapper.writeValueAsString(linkedMapOf("status" to "ok", "metrics" to metrics))
         }
     }

@@ -111,6 +111,25 @@ class ObserveUndeliveredRoundTest {
     }
 
     @Test
+    fun `알림 본문의 마지막 실패에 가장 오래된 미발송의 까닭이 실린다`() {
+        val round = round()
+        observe.answer(900, count = 4, failure = "ConnectException", oldestFailure = "not_configured")
+        round.runTimes(3)
+        val alert = inbox.received.single()
+        assertEquals(watchTitle, alert.title)
+        assertEquals(listOf("미발송: 4건", "가장 오래된 것: 15분 0초 전", "마지막 실패: not_configured"), alert.body.lines())
+        assertFalse(alert.body.contains("ConnectException"), "보내기 실패의 까닭까지 실었다: ${alert.body}")
+    }
+
+    @Test
+    fun `옛 관측 서버면 알림 본문의 마지막 실패에 보내기 실패의 까닭이 실린다`() {
+        val round = round()
+        observe.answer(900, count = 4, failure = "ConnectException")
+        round.runTimes(3)
+        assertEquals(listOf("미발송: 4건", "가장 오래된 것: 15분 0초 전", "마지막 실패: ConnectException"), inbox.received.single().body.lines())
+    }
+
+    @Test
     fun `미발송이 풀리면 해소로 판정한다`() {
         val round = round()
         observe.answer(900)

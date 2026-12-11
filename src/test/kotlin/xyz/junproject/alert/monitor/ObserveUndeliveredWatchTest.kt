@@ -128,6 +128,70 @@ class ObserveUndeliveredWatchTest {
         assertTrue(reason.contains("…"), "잘렸다는 표시가 없다: ${reason.takeLast(50)}")
     }
 
+    // 12-12 — "마지막 실패"는 가장 오래된 미발송 줄의 까닭(oldest_undelivered_alert_last_failure)을 먼저,
+    // 그 칸이 비었거나 없으면(옛 관측 서버) 보내기 바퀴의 까닭(last_dispatch_failure)을 싣는다. 판정에는 쓰지 않는다.
+
+    private fun judgeWithOldestFailure(age: Any?, oldestFailure: Any?, failure: Any? = MISSING, count: Any? = 3) =
+        ObserveUndeliveredWatch.judge(mapper.readTree(healthBody(age, count, failure, oldestFailure)), tenMinutes)
+
+    @Test
+    fun `알림에 가장 오래된 미발송의 실패 까닭을 싣는다`() {
+        val result = judgeWithOldestFailure(900, oldestFailure = "not_configured")
+        assertTrue(result.isProblem(), "준비: $result")
+        assertEquals("미발송: 3건 · 가장 오래된 것: 15분 0초 전 · 마지막 실패: not_configured", result.reason)
+    }
+
+    @Test
+    fun `까닭 칸이 없으면 보내기 실패의 까닭을 싣는다`() {
+        for (oldestFailure in listOf<Any?>(MISSING, "", "   ", "\n\t ", null, 42, true, listOf("not_configured"), mapOf("kind" to "not_configured"))) {
+            val reason = judgeWithOldestFailure(900, oldestFailure = oldestFailure, failure = "ConnectException").reason
+            assertTrue(reason.endsWith(" · 마지막 실패: ConnectException"), "oldestFailure=$oldestFailure: $reason")
+            assertEquals(1, Regex("마지막 실패").findAll(reason).count(), "oldestFailure=$oldestFailure: $reason")
+        }
+    }
+
+    @Test
+    fun `두 까닭이 다 있으면 가장 오래된 미발송의 까닭을 싣는다`() {
+        val reason = judgeWithOldestFailure(900, oldestFailure = "status_401", failure = "ConnectException").reason
+        assertTrue(reason.endsWith(" · 마지막 실패: status_401"), reason)
+        assertFalse(reason.contains("ConnectException"), "보내기 실패의 까닭까지 실었다: $reason")
+    }
+
+    @Test
+    fun `두 까닭이 다 없으면 마지막 실패 칸이 빠진다`() {
+        for (oldestFailure in listOf<Any?>(MISSING, "", "  ", null)) {
+            for (failure in listOf<Any?>(MISSING, "", "  ", null)) {
+                val reason = judgeWithOldestFailure(900, oldestFailure = oldestFailure, failure = failure).reason
+                assertEquals("미발송: 3건 · 가장 오래된 것: 15분 0초 전", reason, "oldestFailure=$oldestFailure · failure=$failure")
+            }
+        }
+    }
+
+    @Test
+    fun `가장 오래된 미발송의 까닭은 판정을 바꾸지 않는다`() {
+        for (oldestFailure in listOf<Any?>(MISSING, "", "not_configured", "x".repeat(5_000))) {
+            assertEquals(ProbeResult.HEALTHY, judgeWithOldestFailure(599, oldestFailure), "599초 · oldestFailure=$oldestFailure")
+            assertEquals(ProbeResult.HEALTHY, judgeWithOldestFailure(0, oldestFailure, count = 0), "미발송 0 · oldestFailure=$oldestFailure")
+            assertEquals(ProbeResult.HEALTHY, judgeWithOldestFailure(900, oldestFailure, count = 0), "건수 0 · 900초 · oldestFailure=$oldestFailure")
+            assertTrue(judgeWithOldestFailure(600, oldestFailure).isProblem(), "600초 · oldestFailure=$oldestFailure")
+            for (age in listOf<Any?>(MISSING, -1, "600", null)) {
+                val result = judgeWithOldestFailure(age, oldestFailure)
+                assertFalse(result.judged, "age=$age · oldestFailure=$oldestFailure 를 판정했다: $result")
+            }
+        }
+    }
+
+    @Test
+    fun `가장 오래된 미발송의 까닭도 공백을 한 칸으로 줄이고 긴 글은 잘라 싣는다`() {
+        val spaced = judgeWithOldestFailure(900, oldestFailure = "  status\n401\t\tunauthorized  ").reason
+        assertTrue(spaced.endsWith(" · 마지막 실패: status 401 unauthorized"), spaced)
+
+        val long = "x".repeat(150) + "TAIL-MARKER" + "y".repeat(5_000)
+        val reason = judgeWithOldestFailure(900, oldestFailure = long, failure = "ConnectException").reason
+        val shown = reason.substringAfter("마지막 실패: ")
+        assertEquals(long.take(200) + "…", shown, "200자에서 자르고 표시를 붙여야 한다 — 길이 ${shown.length}")
+    }
+
     @Test
     fun `새 감시는 기존 감시의 주소 설정을 쓴다`() {
         assertEquals("MONITOR_OBSERVE_URL", ObserveUndeliveredWatch.ADDRESS_VARIABLE)
