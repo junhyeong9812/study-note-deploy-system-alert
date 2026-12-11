@@ -122,6 +122,14 @@ class ObserveUndeliveredRoundTest {
     }
 
     @Test
+    fun `공백이 든 까닭도 알림 본문의 마지막 실패에 그대로 실린다`() {
+        val round = round()
+        observe.answer(900, count = 4, oldestFailure = "http 503")
+        round.runTimes(3)
+        assertEquals(listOf("미발송: 4건", "가장 오래된 것: 15분 0초 전", "마지막 실패: http 503"), inbox.received.single().body.lines())
+    }
+
+    @Test
     fun `옛 관측 서버면 알림 본문의 마지막 실패에 보내기 실패의 까닭이 실린다`() {
         val round = round()
         observe.answer(900, count = 4, failure = "ConnectException")
