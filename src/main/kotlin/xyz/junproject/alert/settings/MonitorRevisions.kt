@@ -41,6 +41,7 @@ sealed interface RevisionOutcome {
  * 감시 대상의 판 — 저장(`alert.db` 의 `settings_revision`) · 검사 · 풀기(주소 설정의 값을 채워 감시 대상으로) · 뜰 때의 차례 · 바퀴의 적용.
  * 주소 설정의 원천은 앱의 설정이다(운영에서는 OS 환경 변수가 그 안에 든다) — [addressVariables] 는 뜰 때 한 번 읽은 이름 → 값.
  * 값(풀어 쓴 주소)은 감시 대상([MonitorDefinition])에만 들어가고 응답 · 기록 · 알림에는 이름과 경로만 나간다.
+ * [builtInWatchNames] 는 판에 들지 않고 알림 서버가 스스로 더하는 감시의 이름 — 판을 적용할 때 그 상태 줄을 지우거나 "감시에서 뺌"으로 닫지 않는다.
  */
 class MonitorRevisions(
     private val store: IncidentStore?,
@@ -50,6 +51,7 @@ class MonitorRevisions(
     private val notifier: FallbackNotifier,
     private val objectMapper: ObjectMapper,
     private val clock: () -> Instant = Instant::now,
+    private val builtInWatchNames: Collection<String> = emptyList(),
 ) : MonitorSetSource {
     private val log = LoggerFactory.getLogger("alert")
     // 로그는 상태가 바뀔 때만 — 실패가 시작될 때 한 번 · 풀릴 때 한 번(바퀴 스레드만 쓴다)
@@ -164,7 +166,7 @@ class MonitorRevisions(
         }
         // 도는 판이 적용된 최신 판일 때만 지운다 — 앞 판 · 파일로 도는 동안 지우면 다른 자리가 더한 대상의 DOWN 줄이 사라진다
         if (next.revision == latest && next.emergencyReason == null) {
-            runCatching { history.deleteStatesExcept(next.definitions.map { it.name }) }
+            runCatching { history.deleteStatesExcept(next.definitions.map { it.name } + builtInWatchNames) }
                 .onFailure { log.warn("alert:alert:stale monitor states not cleared: {}", it.message) }
         }
         return next
@@ -198,7 +200,7 @@ class MonitorRevisions(
         val now = clock()
         var notification: Notification? = null
         val incidentId = try {
-            history.applyRevision(latest, set.definitions.map { it.name }, now) { applied ->
+            history.applyRevision(latest, set.definitions.map { it.name } + builtInWatchNames, now) { applied ->
                 changeNotification(latest, applied, now).also { notification = it }
                     .let { Incident(now, SETTINGS_CHANGE, latest.toString(), it.title, it.body, null, severity = it.severity.name) }
             }

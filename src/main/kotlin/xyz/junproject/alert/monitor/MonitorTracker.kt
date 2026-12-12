@@ -3,11 +3,15 @@ package xyz.junproject.alert.monitor
 import java.time.Duration
 import java.time.Instant
 
-/** 한 번 확인한 결과. 실패면 사람이 읽을 이유를 담는다. */
-data class ProbeResult(val healthy: Boolean, val reason: String = "") {
+/**
+ * 한 번 확인한 결과. 실패면 사람이 읽을 이유를 담는다.
+ * [judged] 가 false 면 이번 확인으로는 정상도 실패도 정하지 않는다 — 상태와 연속 실패 수를 그대로 둔다(본문으로 판정하는 감시가 본문을 얻지 못한 때).
+ */
+data class ProbeResult(val healthy: Boolean, val reason: String = "", val judged: Boolean = true) {
     companion object {
         val HEALTHY = ProbeResult(true)
         fun failed(reason: String) = ProbeResult(false, reason)
+        fun notJudged(reason: String) = ProbeResult(false, reason, judged = false)
     }
 }
 
@@ -47,6 +51,7 @@ class MonitorTracker(
 ) {
     /** 새 확인 결과를 반영한 다음 상태와, 알릴 일이 있으면 그 변화를 돌려준다. */
     fun advance(monitor: String, state: MonitorState, result: ProbeResult, now: Instant): Pair<MonitorState, MonitorTransition?> {
+        if (!result.judged) return state to null
         if (result.healthy) {
             val transition = if (state.status == MonitorStatus.DOWN && state.downSince != null) {
                 MonitorTransition.Recovered(monitor, Duration.between(state.downSince, now), now)
