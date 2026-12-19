@@ -55,7 +55,7 @@ class LogStreamAppender : AsyncAppender() {
             val unsupported = unsupportedAddress(address)
             if (unsupported == null) {
                 redisHost = address!!.host
-                redisPort = address.port.takeIf { it > 0 } ?: 6379
+                redisPort = if (address.port == -1) 6379 else address.port   // -1 = 포트 없음(0 · 범위 밖은 위에서 갈랐다)
             } else {
                 // 로거를 거치지 않고 표준 오류에 바로 쓴다 — 설정 중인 logback 을 다시 타지 않고(되먹임 없음) 컨테이너 출력에 남는다.
                 // 주소의 글자는 싣지 않는다(비밀번호가 들어 있을 수 있다)
@@ -142,6 +142,8 @@ class LogStreamAppender : AsyncAppender() {
             address.scheme != "redis" -> "does not start with redis://"
             address.rawUserInfo != null -> "has credentials"
             address.host.isNullOrBlank() -> "has no host name"
+            address.rawAuthority.endsWith(":") -> "has an empty port"   // URI 는 빈 포트도 -1(없음)로 준다
+            address.port != -1 && address.port !in 1..65535 -> "has a port outside 1-65535"
             !(address.rawPath.isNullOrEmpty() || address.rawPath == "/") -> "has a database number or path"
             address.rawQuery != null || address.rawFragment != null -> "has options (?…)"
             else -> null
