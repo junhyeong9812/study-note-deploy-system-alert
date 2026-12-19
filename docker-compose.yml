@@ -3,6 +3,8 @@
 x-alert-environment: &alert-environment
   ALERT_DATA_PATH: /data/alert.db
   SERVER_NAME: alert
+  LOG_REDIS_URL: ${LOG_REDIS_URL:-}       # 로그를 보낼 Redis(redis://host:port) — 비면 보내지 않는다(.env 에 둔다)
+  LOG_STREAM: ${LOG_STREAM:-logs}
   # 감시·발송은 프록시가 실제로 보내는 자리 하나만 한다 — 각 자리가 매 바퀴 이 주소의 X-Deploy-Slot 을 본다
   ALERT_SLOT_PROBE_URL: http://nginx:16000/health
 
