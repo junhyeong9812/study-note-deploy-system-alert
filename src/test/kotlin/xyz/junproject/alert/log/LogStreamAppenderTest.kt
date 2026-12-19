@@ -16,6 +16,7 @@ import java.net.ConnectException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 로그를 Redis Stream 에도 넣는 appender — 명세(watch-gaps) task 01 의 불변식을 가짜 Redis(테스트 안의 TCP 서버)로 본다.
@@ -136,6 +137,7 @@ class LogStreamAppenderTest {
                 val call = callWithin(CALL_LIMIT_MILLIS) { logging.logger("alert").info("alert:alert:답 없음") }
                 assertTrue(call.finished, "로그 호출이 ${CALL_LIMIT_MILLIS}ms 안에 돌아오지 않았다")
                 assertNull(call.escaped)
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 보내기는 일꾼 스레드 — 다룰 때까지 기다린 뒤 본다
                 assertEquals(1, redis.commands.size, "명령은 보냈어야 한다(답만 없음)")
             }
         }
@@ -149,6 +151,7 @@ class LogStreamAppenderTest {
                 assertTrue(first.finished)
                 assertNull(first.escaped)
                 logging.logger("alert").info("alert:alert:쉬는 중의 줄")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 보내기는 일꾼 스레드 — 두 줄을 다룬 뒤 본다
                 assertEquals(1, redis.connectionCount, "-ERR 뒤에 쉬지 않고 다시 연결했다")
             }
         }
@@ -162,6 +165,7 @@ class LogStreamAppenderTest {
                     val logger = logging.logger("alert")
                     logger.info("alert:alert:실패하는 줄")
                     repeat(5) { logger.info("alert:alert:쉬는 중의 줄 $it") }
+                    assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 보내기는 일꾼 스레드 — 여섯 줄을 다룬 뒤 본다
                     assertEquals(1, redis.connectionCount, "$reply 뒤 쉬는 동안 다시 연결했다")
                     assertEquals(1, redis.commands.size)
                 }
@@ -177,8 +181,10 @@ class LogStreamAppenderTest {
                 val logger = logging.logger("alert")
                 val failedCallStart = System.currentTimeMillis()
                 logger.info("alert:alert:실패하는 줄")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 실패하는 줄을 일꾼이 보낸 뒤에 OK 로 바꾼다(먼저 바꾸면 실패가 없다)
                 redis.reply = FakeRedisReply.OK
                 logger.info("alert:alert:쉬는 중의 줄")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")
                 assertEquals(1, redis.connectionCount)
                 var attempt = 0
                 val resent = redis.waitUntil(3_000) {
@@ -260,6 +266,7 @@ class LogStreamAppenderTest {
                 start.countDown()
                 val results = calls.map { it.get(30, TimeUnit.SECONDS) }
                 pool.shutdown()
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 보내기는 일꾼 스레드 — 여덟 줄을 다룬 뒤 연결 수를 본다
                 for ((thread, call) in results.withIndex()) {
                     assertTrue(call.finished && call.elapsedMillis <= CALL_LIMIT_MILLIS,
                         "스레드 $thread 의 로그 호출이 ${call.elapsedMillis}ms 걸렸다(한도 ${CALL_LIMIT_MILLIS}ms)")
@@ -276,12 +283,13 @@ class LogStreamAppenderTest {
     fun `보내는 중 같은 스레드에서 생긴 로그는 다시 보내지 않는다`() {
         FakeRedisServer().use { redis ->
             StreamLogging(redis.url).use { logging ->
-                var innerLogged = 0
+                val innerLogged = AtomicInteger()   // 연결(과 그 안의 로그)은 일꾼 스레드에서 — 다른 스레드에서 읽으므로 원자 정수
                 withConnectionObserver(onSelect = {
-                    if (innerLogged++ == 0) logging.logger("sun.net.inner").warn("보내는 중에 생긴 줄")
+                    if (innerLogged.getAndIncrement() == 0) logging.logger("sun.net.inner").warn("보내는 중에 생긴 줄")
                 }) { connectionAttempts ->
                     logging.logger("alert").info("alert:alert:바깥 줄")
-                    assertTrue(innerLogged >= 1, "보내는 중에 로그를 남기지 못했다 — 시험이 되지 않는다")
+                    assertTrue(redis.waitUntil { redis.commands.size >= 1 }, "바깥 줄이 오지 않았다")   // 일꾼이 바깥 줄을 보낸 뒤 본다
+                    assertTrue(innerLogged.get() >= 1, "보내는 중에 로그를 남기지 못했다 — 시험이 되지 않는다")
                     assertTrue(connectionAttempts.get() >= 1)
                     logging.logger("alert").info("alert:alert:다음 줄")
                 }

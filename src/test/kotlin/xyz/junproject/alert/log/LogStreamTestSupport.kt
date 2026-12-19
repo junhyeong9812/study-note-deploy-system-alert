@@ -3,7 +3,9 @@ package xyz.junproject.alert.log
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.Logger
 import ch.qos.logback.classic.LoggerContext
+import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.classic.util.LogbackMDCAdapter
+import ch.qos.logback.core.UnsynchronizedAppenderBase
 import java.net.InetAddress
 import java.net.ProxySelector
 import java.net.ServerSocket
@@ -36,16 +38,47 @@ class StreamLogging(
         start()
     }
 
+    /** 루트에 온 줄의 수 — appender 의 [LogStreamAppender.handledLines](일꾼이 다룬 줄의 수)와 견준다 */
+    private val seen = CountingAppender(loggerContext)
+
     init {
         val root = loggerContext.getLogger(Logger.ROOT_LOGGER_NAME)
         root.level = Level.INFO
+        root.addAppender(seen)       // 대기열에 넣기 전에 센다 — 다룬 수가 본 수를 앞지르지 않게
         root.addAppender(appender)
     }
 
     fun logger(name: String): Logger = loggerContext.getLogger(name)
 
+    /**
+     * 보내기는 appender 의 일꾼 스레드가 한다(로그 호출은 대기열에 넣고 돌아온다) — 지금까지 남긴 줄을 일꾼이 모두 다룰 때까지 기다린다.
+     * 쉬는 중이라 보내지 않은 줄도 "다뤘다"에 든다(쉼은 일꾼이 본다). 대기열에 들지 않은 줄(주소 없음 · 되먹임 · 대기열이 참)이 있으면 참이 되지 않는다.
+     */
+    fun awaitHandled(limitMillis: Long = 3_000): Boolean {
+        val deadline = System.currentTimeMillis() + limitMillis
+        while (System.currentTimeMillis() < deadline) {
+            if (appender.handledLines.get() == seen.count.get().toLong()) return true
+            Thread.sleep(5)
+        }
+        return appender.handledLines.get() == seen.count.get().toLong()
+    }
+
     override fun close() {
         loggerContext.stop()
+    }
+}
+
+/** 받은 줄을 세기만 하는 appender */
+class CountingAppender(loggerContext: LoggerContext) : UnsynchronizedAppenderBase<ILoggingEvent>() {
+    val count = AtomicInteger()
+
+    init {
+        context = loggerContext
+        start()
+    }
+
+    override fun append(event: ILoggingEvent) {
+        count.incrementAndGet()
     }
 }
 

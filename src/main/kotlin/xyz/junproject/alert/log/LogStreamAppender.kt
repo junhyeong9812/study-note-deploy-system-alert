@@ -1,5 +1,6 @@
 package xyz.junproject.alert.log
 
+import ch.qos.logback.classic.AsyncAppender
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.classic.spi.ThrowableProxyUtil
@@ -8,21 +9,26 @@ import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URI
-import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 로그 규약 — 표준 출력에 남는 로그를 Redis Stream 에도 넣는다(관측 서버가 모은다).
  * `XADD <stream> MAXLEN ~ 10000 * level <info|warning|error> line <requestId:server-name:message>`
  *
  * - [redisUrl](`LOG_REDIS_URL`, `redis://host:port`)이 비었거나 해석할 수 없으면 아무것도 보내지 않는다.
- * - 실패는 무해: 연결 · 응답 읽기 각각 [timeoutMillis] 제한, 실패하면 [pauseMillis] 동안 보내지 않는다, 오류는 모두 삼킨다.
- *   로그를 남기는 스레드(감시 바퀴 등)가 Redis 때문에 오래 붙잡히지 않게 하는 것이 목적이다.
+ * - 로그를 남기는 스레드(감시 바퀴 등)는 기다리지 않는다: logback 의 [AsyncAppender] 대기열에 넣고 바로 돌아오며,
+ *   보내기는 대기열의 일꾼 스레드 하나가 한다. 대기열이 차면 그 줄은 스트림에 가지 않는다(표준 출력에는 남는다) —
+ *   80% 가 차면 info 이하부터 버리고(AsyncAppender 의 기본), 다 차면 남은 줄도 버린다(neverBlock).
+ * - 일꾼도 영영 멈추지 않는다: 연결은 [timeoutMillis], 연결 뒤의 쓰기 · 응답 읽기 전체도 [timeoutMillis] 기한 —
+ *   기한이 지나면 소켓을 닫아 막힌 쓰기를 푼다. 실패하면 [pauseMillis] 동안 보내지 않는다, 오류는 모두 삼킨다.
  * - 외부 redis 클라이언트 없이 RESP 를 직접 쓴다 — 알림 서버는 Redis 없이도 떠서 감시한다.
- * - 이 appender 는 스스로 로그를 남기지 않고, 보내는 동안 같은 스레드에서 생긴 로그는 보내지 않는다(되먹임 막기).
+ * - 이 appender 는 스스로 로그를 남기지 않고, 보내는 동안 일꾼 스레드에서 생긴 로그는 대기열에 넣지 않는다(되먹임 막기).
  *
  * 설정은 `logback-spring.xml` 에서 환경 변수로 넣는다.
  */
-class LogStreamAppender : UnsynchronizedAppenderBase<ILoggingEvent>() {
+class LogStreamAppender : AsyncAppender() {
     var redisUrl: String = ""
     var stream: String = "logs"
     var serverName: String = "alert"
@@ -31,31 +37,53 @@ class LogStreamAppender : UnsynchronizedAppenderBase<ILoggingEvent>() {
 
     private var redisHost: String? = null
     private var redisPort: Int = 6379
-    private val sendLock = ReentrantLock()
     private val sending: ThreadLocal<Boolean> = ThreadLocal.withInitial { false }
     @Volatile private var pausedUntil: Long = 0
+    private var deadlines: ScheduledThreadPoolExecutor? = null
+    /** 일꾼이 다룬 줄의 수(보냈든 쉬느라 넘겼든 실패했든) — 테스트가 일꾼을 기다리는 데 쓴다 */
+    internal val handledLines = AtomicLong()
+
+    init {
+        queueSize = QUEUE_SIZE
+        isNeverBlock = true
+    }
 
     override fun start() {
         val parsed = runCatching { URI(redisUrl.trim()) }.getOrNull()
         redisHost = parsed?.host?.takeIf { it.isNotBlank() }
         redisPort = parsed?.port?.takeIf { it > 0 } ?: 6379
         if (redisUrl.isNotBlank() && redisHost == null) addWarn("LOG_REDIS_URL is not redis://host:port — logs are not sent to the stream")
+        deadlines = ScheduledThreadPoolExecutor(1) { task -> Thread(task, "log-stream-deadline").apply { isDaemon = true } }
+            .apply { removeOnCancelPolicy = true }
+        addAppender(Sender().also { it.context = context; it.start() })
         super.start()
     }
 
+    override fun stop() {
+        super.stop()
+        deadlines?.shutdownNow()
+    }
+
+    /** 로그를 남기는 스레드에서 돈다 — 대기열에 넣을지만 정한다(쉼은 일꾼이 본다 — 쉬는 동안의 줄은 일꾼이 곧바로 넘긴다) */
     override fun append(event: ILoggingEvent) {
-        val host = redisHost ?: return
-        if (sending.get() || System.currentTimeMillis() < pausedUntil) return
-        sending.set(true)
-        sendLock.lock()
-        try {
-            if (System.currentTimeMillis() < pausedUntil) return
-            if (!send(host, levelName(event.level), line(event))) pausedUntil = System.currentTimeMillis() + pauseMillis
-        } catch (error: Exception) {
-            pausedUntil = System.currentTimeMillis() + pauseMillis
-        } finally {
-            sendLock.unlock()
-            sending.set(false)
+        if (redisHost == null || sending.get()) return
+        super.append(event)
+    }
+
+    /** 대기열의 일꾼 스레드에서 돈다 — 한 줄을 보낸다 */
+    private inner class Sender : UnsynchronizedAppenderBase<ILoggingEvent>() {
+        override fun append(event: ILoggingEvent) {
+            val host = redisHost ?: return
+            sending.set(true)
+            try {
+                if (System.currentTimeMillis() < pausedUntil) return
+                if (!send(host, levelName(event.level), line(event))) pausedUntil = System.currentTimeMillis() + pauseMillis
+            } catch (error: Exception) {
+                pausedUntil = System.currentTimeMillis() + pauseMillis
+            } finally {
+                sending.set(false)
+                handledLines.incrementAndGet()
+            }
         }
     }
 
@@ -72,20 +100,29 @@ class LogStreamAppender : UnsynchronizedAppenderBase<ILoggingEvent>() {
         return body + throwable
     }
 
-    /** 응답의 첫 바이트가 오류(`-`)가 아니면 성공 */
+    /** 응답의 첫 바이트가 오류(`-`)가 아니면 성공. 연결 뒤의 쓰기 · 읽기는 기한이 지나면 소켓을 닫아 끊는다 */
     private fun send(host: String, level: String, line: String): Boolean {
+        val command = respArray("XADD", stream.ifBlank { "logs" }, "MAXLEN", "~", "10000", "*", "level", level, "line", line)
         Socket().use { socket ->
             socket.connect(InetSocketAddress(host, redisPort), timeoutMillis)
             socket.soTimeout = timeoutMillis
-            val output = socket.getOutputStream()
-            output.write(respArray("XADD", stream.ifBlank { "logs" }, "MAXLEN", "~", "10000", "*", "level", level, "line", line))
-            output.flush()
-            val first = socket.getInputStream().read()
-            return first != -1 && first != '-'.code
+            val deadline = deadlines!!.schedule({ runCatching { socket.close() } }, timeoutMillis.toLong(), TimeUnit.MILLISECONDS)
+            try {
+                val output = socket.getOutputStream()
+                output.write(command)
+                output.flush()
+                val first = socket.getInputStream().read()
+                return first != -1 && first != '-'.code
+            } finally {
+                deadline.cancel(false)
+            }
         }
     }
 
     companion object {
+        /** 대기열의 크기 — 80%(820줄)가 넘게 차면 info 이하를 버린다. 알림 서버가 한꺼번에 남기는 줄(시작 · 한 바퀴)은 수십 줄이다 */
+        const val QUEUE_SIZE = 1024
+
         private const val APP_LOGGER = "alert"
         private const val APP_REQUEST_ID = "alert"
         private const val APP_PREFIX = "alert:alert:"
