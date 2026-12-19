@@ -38,6 +38,7 @@ class LogStreamAppenderTest {
         FakeRedisServer().use { redis ->
             StreamLogging(redis.url).use { logging ->
                 logging.logger("alert").info("alert:alert:감시 바퀴 — 12개 UP")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 닫을 때의 비우기(최대 1초)에 기대지 않고 일꾼이 다룬 뒤 닫는다
             }
             assertEquals(1, redis.commands.size)
             val command = redis.commands.single()
@@ -56,6 +57,7 @@ class LogStreamAppenderTest {
         FakeRedisServer().use { redis ->
             StreamLogging(redis.url, stream = "logs-test").use { logging ->
                 logging.logger("alert").info("alert:alert:one")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 닫을 때의 비우기(최대 1초)에 기대지 않고 일꾼이 다룬 뒤 닫는다
             }
             assertEquals("logs-test", redis.commands.single().arguments[1])
         }
@@ -71,6 +73,7 @@ class LogStreamAppenderTest {
                 logger.info("alert:alert:정보")
                 logger.warn("alert:alert:경고")
                 logger.error("alert:alert:오류")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 닫을 때의 비우기(최대 1초)에 기대지 않고 일꾼이 다룬 뒤 닫는다
             }
             assertEquals(
                 listOf("info" to "alert:alert:정보", "warning" to "alert:alert:경고", "error" to "alert:alert:오류"),
@@ -85,6 +88,7 @@ class LogStreamAppenderTest {
             StreamLogging(redis.url).use { logging ->
                 val failure = IllegalStateException("감시 실패", ConnectException("연결 거절"))
                 logging.logger("xyz.junproject.alert.monitor.MonitorRound").error("한 바퀴가 멈췄다", failure)
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 닫을 때의 비우기(최대 1초)에 기대지 않고 일꾼이 다룬 뒤 닫는다
             }
             val arguments = redis.commands.single().arguments
             assertEquals("error", arguments[7])
@@ -107,6 +111,7 @@ class LogStreamAppenderTest {
             StreamLogging(redis.url, serverName = "front").use { logging ->
                 logging.logger("alert").info("alert:alert:감시 시작: 12개")
                 logging.logger("org.springframework.web.servlet.DispatcherServlet").info("Completed initialization in 1 ms")
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 닫을 때의 비우기(최대 1초)에 기대지 않고 일꾼이 다룬 뒤 닫는다
             }
             val lines = redis.commands.map { it.arguments[9] }
             assertEquals(listOf("alert:front:감시 시작: 12개", "-:front:[DispatcherServlet] Completed initialization in 1 ms"), lines)
@@ -158,6 +163,20 @@ class LogStreamAppenderTest {
     }
 
     @Test
+    fun `Redis 가 아닌 서비스의 응답은 실패로 세어 쉰다`() {
+        FakeRedisServer(FakeRedisReply.NOT_REDIS).use { redis ->
+            StreamLogging(redis.url, timeoutMillis = TIMEOUT_MILLIS, pauseMillis = 60_000).use { logging ->
+                val logger = logging.logger("alert")
+                logger.info("alert:alert:첫 줄")
+                repeat(3) { logger.info("alert:alert:쉬는 중의 줄 $it") }
+                assertTrue(logging.awaitHandled(), "일꾼이 줄을 다루지 않았다")
+                assertEquals(1, redis.commands.size, "첫 줄의 명령은 갔어야 한다 — 응답을 받지 않았으면 시험이 아니다")
+                assertEquals(1, redis.connectionCount, "HTTP 응답을 성공으로 세어 쉬지 않고 다시 연결했다")
+            }
+        }
+    }
+
+    @Test
     fun `실패 뒤 쉬는 동안에는 다시 연결하지 않는다`() {
         for (reply in listOf(FakeRedisReply.ERROR, FakeRedisReply.SILENT)) {
             FakeRedisServer(reply).use { redis ->
@@ -192,6 +211,8 @@ class LogStreamAppenderTest {
                     redis.connectionCount >= 2
                 }
                 assertTrue(resent, "쉼(${pauseMillis}ms)이 끝나도 다시 보내지 않았다")
+                // 연결을 받은 것과 명령을 다 읽은 것은 다른 때다 — 둘째 명령이 도착한 뒤 읽는다
+                assertTrue(redis.waitUntil { redis.commands.size >= 2 }, "둘째 연결의 명령이 도착하지 않았다")
                 assertTrue(redis.connectionTimes[1] - failedCallStart >= pauseMillis,
                     "쉼이 끝나기 전에 다시 연결했다: ${redis.connectionTimes[1] - failedCallStart}ms")
                 val resentLine = redis.commands[1].arguments[9]
@@ -214,7 +235,10 @@ class LogStreamAppenderTest {
             }
             assertEquals(0, connectionAttempts.get(), "주소가 비었는데 연결을 시도했다")
             FakeRedisServer().use { redis ->
-                StreamLogging(redis.url).use { it.logger("alert").info("alert:alert:주소 있음") }
+                StreamLogging(redis.url).use {
+                    it.logger("alert").info("alert:alert:주소 있음")
+                    assertTrue(it.awaitHandled(), "일꾼이 줄을 다루지 않았다")   // 닫을 때의 비우기에 기대지 않는다
+                }
                 assertTrue(connectionAttempts.get() >= 1, "관찰자가 연결 시도를 보지 못한다 — 위의 0 은 시험이 아니다")
             }
         }
@@ -240,6 +264,7 @@ class LogStreamAppenderTest {
                 start.countDown()
                 pool.shutdown()
                 assertTrue(pool.awaitTermination(30, TimeUnit.SECONDS))
+                assertTrue(logging.awaitHandled(10_000), "일꾼이 200줄을 다 다루지 않았다(대기열에서 버려졌거나 늦다)")   // 닫을 때의 비우기(최대 1초)에 기대지 않는다
             }
             val expected = (0 until threads).flatMap { thread -> (0 until linesPerThread).map { "alert:alert:스레드 $thread 줄 $it — 한국어" } }
             val received = redis.commands.map { it.arguments[9] }
@@ -293,6 +318,8 @@ class LogStreamAppenderTest {
                     assertTrue(connectionAttempts.get() >= 1)
                     logging.logger("alert").info("alert:alert:다음 줄")
                 }
+                // 닫을 때의 비우기에 기대지 않고 다음 줄이 도착한 뒤 닫는다(되먹임 줄은 대기열에 들지 않아 awaitHandled 로는 기다릴 수 없다)
+                assertTrue(redis.waitUntil { redis.commands.any { it.arguments[9] == "alert:alert:다음 줄" } }, "다음 줄이 오지 않았다")
             }
             assertEquals(listOf("alert:alert:바깥 줄", "alert:alert:다음 줄"), redis.commands.map { it.arguments[9] })
         }

@@ -49,10 +49,19 @@ class LogStreamAppender : AsyncAppender() {
     }
 
     override fun start() {
-        val parsed = runCatching { URI(redisUrl.trim()) }.getOrNull()
-        redisHost = parsed?.host?.takeIf { it.isNotBlank() }
-        redisPort = parsed?.port?.takeIf { it > 0 } ?: 6379
-        if (redisUrl.isNotBlank() && redisHost == null) addWarn("LOG_REDIS_URL is not redis://host:port — logs are not sent to the stream")
+        redisHost = null
+        if (redisUrl.isNotBlank()) {
+            val address = runCatching { URI(redisUrl.trim()) }.getOrNull()
+            val unsupported = unsupportedAddress(address)
+            if (unsupported == null) {
+                redisHost = address!!.host
+                redisPort = address.port.takeIf { it > 0 } ?: 6379
+            } else {
+                // 로거를 거치지 않고 표준 오류에 바로 쓴다 — 설정 중인 logback 을 다시 타지 않고(되먹임 없음) 컨테이너 출력에 남는다.
+                // 주소의 글자는 싣지 않는다(비밀번호가 들어 있을 수 있다)
+                System.err.println("log stream disabled: LOG_REDIS_URL $unsupported — only redis://host or redis://host:port is supported")
+            }
+        }
         deadlines = ScheduledThreadPoolExecutor(1) { task -> Thread(task, "log-stream-deadline").apply { isDaemon = true } }
             .apply { removeOnCancelPolicy = true }
         addAppender(Sender().also { it.context = context; it.start() })
@@ -100,7 +109,7 @@ class LogStreamAppender : AsyncAppender() {
         return body + throwable
     }
 
-    /** 응답의 첫 바이트가 오류(`-`)가 아니면 성공. 연결 뒤의 쓰기 · 읽기는 기한이 지나면 소켓을 닫아 끊는다 */
+    /** 응답의 첫 바이트가 bulk string(`$`)이면 성공 — 끊김 · 오류(`-`) · Redis 가 아닌 서비스의 응답은 실패. 연결 뒤의 쓰기 · 읽기는 기한이 지나면 소켓을 닫아 끊는다 */
     private fun send(host: String, level: String, line: String): Boolean {
         val command = respArray("XADD", stream.ifBlank { "logs" }, "MAXLEN", "~", "10000", "*", "level", level, "line", line)
         Socket().use { socket ->
@@ -111,8 +120,7 @@ class LogStreamAppender : AsyncAppender() {
                 val output = socket.getOutputStream()
                 output.write(command)
                 output.flush()
-                val first = socket.getInputStream().read()
-                return first != -1 && first != '-'.code
+                return socket.getInputStream().read() == '$'.code   // XADD 의 정상 응답은 bulk string(항목 ID) 뿐이다
             } finally {
                 deadline.cancel(false)
             }
@@ -126,6 +134,18 @@ class LogStreamAppender : AsyncAppender() {
         private const val APP_LOGGER = "alert"
         private const val APP_REQUEST_ID = "alert"
         private const val APP_PREFIX = "alert:alert:"
+
+        /** 이 구현이 쓸 수 없는 주소의 갈래(주소의 글자 없이) — 쓸 수 있으면(`redis://host` · `redis://host:port`) null */
+        internal fun unsupportedAddress(address: URI?): String? = when {
+            address == null -> "is not a URL"
+            address.scheme == "rediss" -> "uses TLS (rediss://)"
+            address.scheme != "redis" -> "does not start with redis://"
+            address.rawUserInfo != null -> "has credentials"
+            address.host.isNullOrBlank() -> "has no host name"
+            !(address.rawPath.isNullOrEmpty() || address.rawPath == "/") -> "has a database number or path"
+            address.rawQuery != null || address.rawFragment != null -> "has options (?…)"
+            else -> null
+        }
 
         internal fun levelName(level: Level): String = when {
             level.isGreaterOrEqual(Level.ERROR) -> "error"

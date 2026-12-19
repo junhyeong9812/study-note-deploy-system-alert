@@ -18,6 +18,8 @@ enum class FakeRedisReply {
     SILENT,
     /** 연결은 받지만 아무것도 읽지 않는다 — 보내는 쪽의 쓰기가 막힌다 */
     NOT_READING,
+    /** 명령을 끝까지 읽고 Redis 가 아닌 서비스처럼 답한다(`HTTP/1.1 400 Bad Request`) */
+    NOT_REDIS,
 }
 
 /** 받은 RESP 배열 하나 — [declaredLengths] 는 `$<길이>` 에 적힌 값, [wellFormed] 는 길이만큼 읽은 뒤 `\r\n` 이 이어졌는지 */
@@ -67,6 +69,7 @@ class FakeRedisServer(
             when (mode) {
                 FakeRedisReply.OK -> output.write("\$15\r\n1700000000000-0\r\n".toByteArray())
                 FakeRedisReply.ERROR -> output.write("-ERR fake failure\r\n".toByteArray())
+                FakeRedisReply.NOT_REDIS -> output.write("HTTP/1.1 400 Bad Request\r\n\r\n".toByteArray())
                 else -> return
             }
             output.flush()
