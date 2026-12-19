@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 표준 출력은 Spring Boot 의 기본 그대로 + 같은 로그를 Redis Stream 에도(LogStreamAppender — LOG_REDIS_URL 이 비면 보내지 않는다) -->
+<configuration>
+	<include resource="org/springframework/boot/logging/logback/defaults.xml"/>
+	<include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
+	<appender name="STREAM" class="xyz.junproject.alert.log.LogStreamAppender">
+		<redisUrl>${LOG_REDIS_URL:-}</redisUrl>
+		<stream>${LOG_STREAM:-logs}</stream>
+		<serverName>${SERVER_NAME:-alert}</serverName>
+	</appender>
+	<root level="INFO">
+		<appender-ref ref="CONSOLE"/>
+		<appender-ref ref="STREAM"/>
+	</root>
+</configuration>
