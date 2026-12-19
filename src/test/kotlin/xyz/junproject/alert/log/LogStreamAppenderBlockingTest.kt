@@ -45,6 +45,37 @@ class LogStreamAppenderBlockingTest {
     }
 
     @Test
+    fun `느리게 답하는 Redis 에 대기열보다 많은 경고를 남겨도 로그 호출은 기다리지 않고 돌아온다`() {
+        // 줄마다 150ms 걸려 성공한다(시간 제한 안 — 실패도 쉼도 없다). 경고는 대기열이 80% 차도 버려지지 않으므로 대기열을 끝까지 채운다.
+        // 막혔다면: 대기열을 넘친 200줄 × 150ms = 30초. 한도(callLimitMillis)는 그보다 충분히 작고, 대기열에 넣는 1200여 번(수십 ms)보다는 크다.
+        val replyDelayMillis = 150L
+        val lines = LogStreamAppender.QUEUE_SIZE + 200
+        FakeRedisServer(FakeRedisReply.OK, replyDelayMillis = replyDelayMillis).use { redis ->
+            StreamLogging(redis.url, timeoutMillis = timeoutMillis).use { logging ->
+                val logger = logging.logger("alert")
+                val call = callWithin(callLimitMillis) { repeat(lines) { logger.warn("alert:alert:경고 $it") } }
+                assertTrue(call.finished, "대기열보다 많은 줄(${lines})을 남기는 호출이 ${callLimitMillis}ms 안에 돌아오지 않았다(대기열이 차면 기다린다)")
+                assertNull(call.escaped)
+                assertTrue(redis.waitUntil { redis.commands.isNotEmpty() }, "느린 Redis 에 한 줄도 가지 않았다 — 느린 보내기를 시험하지 못했다")
+            }
+        }
+    }
+
+    @Test
+    fun `느리게 답하는 Redis 여도 대기열 크기 안의 info 줄은 버리지 않고 모두 보낸다`() {
+        // 줄마다 2ms 늦게 답한다 — 남기는 쪽이 훨씬 빨라 줄이 대기열에 쌓인다. 800줄은 info 를 버리기 시작하는 80%(820줄 넘게) 아래다.
+        val lines = 800
+        FakeRedisServer(FakeRedisReply.OK, replyDelayMillis = 2).use { redis ->
+            StreamLogging(redis.url, timeoutMillis = timeoutMillis).use { logging ->
+                val logger = logging.logger("alert")
+                repeat(lines) { logger.info("alert:alert:정보 $it") }
+                assertTrue(logging.awaitHandled(60_000), "일꾼이 ${lines}줄을 다 다루지 않았다 — 대기열에서 버려졌다")
+                assertEquals(lines, redis.commands.size)
+            }
+        }
+    }
+
+    @Test
     fun `답하지 않는 Redis 여도 로그 호출은 보내기를 기다리지 않고 시간 제한보다 빨리 돌아온다`() {
         FakeRedisServer(FakeRedisReply.SILENT).use { redis ->
             StreamLogging(redis.url, timeoutMillis = timeoutMillis).use { logging ->
